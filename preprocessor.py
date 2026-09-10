@@ -1,50 +1,86 @@
 import re
 import pandas as pd
-def preprocess(data):
-    pattern = '\d{1,2}/\d{1,2}/\d{2,4},\s\d{1,2}:\d{2}\s-\s'
 
-    messages = re.split(pattern, data)[1:]
-    dates = re.findall(pattern, data)
 
-    df = pd.DataFrame({'user_message': messages, 'message_date': dates})
-    # convert message_date type
-    df['message_date'] = pd.to_datetime(df['message_date'], format='%d/%m/%Y, %H:%M - ')
+PATTERN = re.compile(
+    r'^(\d{1,2}/\d{1,2}/\d{2,4},\s\d{1,2}:\d{2}(?:\s?[APMapm]{2})?\s-\s)',
+    re.MULTILINE
+)
 
-    df.rename(columns={'message_date': 'date'}, inplace=True)
 
-    users = []
-    messages = []
-    for message in df['user_message']:
-        entry = re.split('([\w\W]+?):\s', message)
-        if entry[1:]:  # user name
-            users.append(entry[1])
-            messages.append(" ".join(entry[2:]))
+def preprocess(data, day_first=True):
+    """
+    Parse WhatsApp exported chat text
+    Supports:
+    12/08/2026, 21:30 - User: Message
+
+    and
+
+    12/08/2026, 9:30 PM - User: Message
+    """
+
+    messages = re.split(PATTERN, data)[1:]
+
+    dates = messages[0::2]
+    texts = messages[1::2]
+
+    rows = []
+
+    for date_str, text in zip(dates, texts):
+
+        text = text.strip()
+
+        user_match = re.match(r'^([^:]+):\s(.*)', text, flags=re.S)
+
+        if user_match:
+            user = user_match.group(1).strip()
+            message = user_match.group(2).strip()
         else:
-            users.append('group_notification')
-            messages.append(entry[0])
+            user = "group_notification"
+            message = text
 
-    df['user'] = users
-    df['message'] = messages
-    df.drop(columns=['user_message'], inplace=True)
+        rows.append(
+            {
+                "raw_date": date_str.replace(" - ", "").strip(),
+                "user": user,
+                "message": message
+            }
+        )
 
-    df['only_date'] = df['date'].dt.date
-    df['year'] = df['date'].dt.year
-    df['month_num'] = df['date'].dt.month
-    df['month'] = df['date'].dt.month_name()
-    df['day'] = df['date'].dt.day
-    df['day_name'] = df['date'].dt.day_name()
-    df['hour'] = df['date'].dt.hour
-    df['minute'] = df['date'].dt.minute
+    df = pd.DataFrame(rows)
 
-    period = []
-    for hour in df[['day_name', 'hour']]['hour']:
-        if hour == 23:
-            period.append(str(hour) + "-" + str('00'))
-        elif hour == 0:
-            period.append(str('00') + "-" + str(hour + 1))
-        else:
-            period.append(str(hour) + "-" + str(hour + 1))
+    if df.empty:
+        return pd.DataFrame()
 
-    df['period'] = period
+    df["date"] = pd.to_datetime(
+        df["raw_date"],
+        dayfirst=day_first,
+        errors="coerce"
+    )
+
+    df = df.dropna(subset=["date"]).reset_index(drop=True)
+
+    df["only_date"] = df["date"].dt.date
+
+    df["year"] = df["date"].dt.year
+    df["month_num"] = df["date"].dt.month
+    df["month"] = df["date"].dt.month_name()
+
+    df["day"] = df["date"].dt.day
+    df["day_name"] = df["date"].dt.day_name()
+
+    df["hour"] = df["date"].dt.hour
+    df["minute"] = df["date"].dt.minute
+
+    periods = []
+
+    for hour in df["hour"]:
+
+        start = f"{hour:02d}"
+        end = f"{(hour + 1) % 24:02d}"
+
+        periods.append(f"{start}-{end}")
+
+    df["period"] = periods
 
     return df

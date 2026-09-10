@@ -1,0 +1,9 @@
+streamlit>=1.40
+pandas>=2.2
+matplotlib>=3.9
+seaborn>=0.13
+wordcloud>=1.9
+scikit-learn>=1.5
+groq>=1.0
+python-dotenv>=1.0
+plotly
