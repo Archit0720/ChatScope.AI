@@ -14,7 +14,7 @@ from streamlit.errors import StreamlitSecretNotFoundError
 
 import helper
 import preprocessor
-from rag import ChatRAG
+from rag import ChatRAG, KnowledgeBaseRAG
 
 
 load_dotenv()
@@ -875,8 +875,8 @@ with ai_tab:
         with st.container(border=True):
             st.markdown("### Quick chat Q&A")
             st.write(
-                "Ask about the conversation you uploaded. ChatScope retrieves relevant "
-                "messages locally, then Groq answers with citations. No knowledge base is saved."
+                "Ask about the conversation you uploaded. ChatScope quickly finds relevant "
+                "messages locally without loading an embedding model, then Groq answers with citations."
             )
         selected_rag_key = (
             "chat",
@@ -964,7 +964,7 @@ with ai_tab:
                         build_status.write(
                             f"Embedding {len(knowledge_df):,} messages locally and indexing them in Chroma..."
                         )
-                        knowledge_rag = ChatRAG(knowledge_df)
+                        knowledge_rag = KnowledgeBaseRAG(knowledge_df)
                         st.session_state["knowledge_base_rag"] = knowledge_rag
                         st.session_state["knowledge_base_key"] = knowledge_key
                         st.session_state["knowledge_base_stats"] = {
@@ -1084,11 +1084,14 @@ with ai_tab:
                     if answer_mode == "Create a knowledge base":
                         rag = st.session_state["knowledge_base_rag"]
                     else:
-                        if st.session_state.get("chat_rag_key") != selected_rag_key:
-                            status.write("Embedding chat messages locally...")
-                            st.session_state["chat_rag"] = ChatRAG(scoped_df)
-                            st.session_state["chat_rag_key"] = selected_rag_key
-                        rag = st.session_state["chat_rag"]
+                        if (
+                            st.session_state.get("chat_tfidf_rag_key")
+                            != selected_rag_key
+                        ):
+                            status.write("Preparing lightweight local chat search...")
+                            st.session_state["chat_tfidf_rag"] = ChatRAG(scoped_df)
+                            st.session_state["chat_tfidf_rag_key"] = selected_rag_key
+                        rag = st.session_state["chat_tfidf_rag"]
 
                     status.write("Finding supporting messages...")
                     contexts = rag.retrieve(

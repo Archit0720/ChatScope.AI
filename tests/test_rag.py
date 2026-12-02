@@ -49,7 +49,7 @@ class ChatRAGTests(unittest.TestCase):
             "_get_embedding_model",
             return_value=FakeEmbeddingModel(),
         ):
-            search = rag.ChatRAG(chat)
+            search = rag.KnowledgeBaseRAG(chat)
             results = search.retrieve(
                 "Who is Asha?",
                 top_k=1,
@@ -62,6 +62,45 @@ class ChatRAGTests(unittest.TestCase):
         )
         self.assertTrue(results[1]["direct_mention"])
         self.assertEqual(results[1]["message"], "Asha said the launch is Friday.")
+
+    def test_quick_chat_uses_tfidf_without_loading_embeddings(self):
+        chat = pd.DataFrame(
+            [
+                {
+                    "date": pd.Timestamp("2025-01-01 09:00"),
+                    "user": "Archit",
+                    "message": "I organized the team dinner last Friday.",
+                },
+                {
+                    "date": pd.Timestamp("2025-01-01 09:02"),
+                    "user": "Bob",
+                    "message": "The restaurant was excellent.",
+                },
+                {
+                    "date": pd.Timestamp("2025-01-01 09:03"),
+                    "user": "Alice",
+                    "message": "We should plan another dinner soon.",
+                },
+            ]
+        )
+        with patch.object(
+            rag,
+            "_get_embedding_model",
+            side_effect=AssertionError("Quick chat must not load embeddings"),
+        ):
+            search = rag.ChatRAG(chat)
+            results = search.retrieve(
+                "Who is Archit?",
+                top_k=2,
+                context_window=1,
+            )
+
+        self.assertTrue(results)
+        self.assertTrue(any(item["direct_mention"] for item in results))
+        self.assertEqual(
+            next(item for item in results if item["direct_mention"])["user"],
+            "Archit",
+        )
 
 
 if __name__ == "__main__":

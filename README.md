@@ -11,7 +11,7 @@ dashboard and a private, evidence-grounded chat assistant.
 - Run embeddings and vector retrieval locally; no hosted vector database is
   required.
 
-## RAG pipeline
+## Knowledge-base RAG pipeline
 
 1. The uploaded TXT export is parsed and filtered in the app session.
 2. Messages are split into overlapping chunks and embedded locally with the
@@ -30,12 +30,13 @@ messages and vectors are not written to a shared persistent database. As with
 any hosted app, the uploaded export is present in the Streamlit server's memory
 for the duration of the session.
 
-In **Ask AI**, choose **Ask this chat** for direct Q&A over the currently
-uploaded conversation. Choose **Create a knowledge base** to combine the
-current export with up to four additional exports and reuse that session-only
-index across questions. The knowledge base is held in memory for the active
-browser session; it is not a permanent archive and is discarded when that
-session ends.
+In **Ask AI**, **Ask this chat** uses lightweight TF-IDF search over the
+currently uploaded conversation, so it does not download or initialize the
+embedding model. Choose **Create a knowledge base** to combine the current
+export with up to four additional exports and reuse a Chroma index with local
+embeddings across questions. The knowledge base is held in memory for the
+active browser session; it is not a permanent archive and is discarded when
+that session ends.
 
 On Windows, FastEmbed uses the system certificate store for model downloads so
 trusted machine/proxy certificates can validate HTTPS connections. Do not

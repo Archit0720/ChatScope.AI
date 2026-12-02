@@ -4,6 +4,8 @@ import uuid
 
 import chromadb
 import truststore
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 truststore.inject_into_ssl()
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -68,7 +70,7 @@ def _split_message(message):
     return [chunk for chunk in chunks if chunk]
 
 
-class ChatRAG:
+class KnowledgeBaseRAG:
     """Private, per-session Chroma retrieval with local multilingual embeddings."""
 
     PREFERRED_MODELS = [
@@ -169,6 +171,7 @@ class ChatRAG:
             index
             for index, message in enumerate(self.documents)
             if target_name in message.lower()
+            or target_name in str(self.df.iloc[index]["user"]).lower()
         ]
 
     def _add_conversation_context(self, selected_indices, context_window):
@@ -253,7 +256,12 @@ class ChatRAG:
                     "source": str(self.df.iloc[index].get("source", "Uploaded chat")),
                     "score": scores_by_index.get(index),
                     "direct_mention": bool(
-                        target_name and target_name in message.lower()
+                        target_name
+                        and (
+                            target_name in message.lower()
+                            or target_name
+                            in str(self.df.iloc[index]["user"]).lower()
+                        )
                     ),
                     "source_index": int(index),
                 }
@@ -306,7 +314,6 @@ class ChatRAG:
                 "evidence_count": 0,
             }
 
-        selected_model = model or self.PREFERRED_MODELS[0]
         evidence, evidence_count = self._build_evidence(contexts)
         system_prompt = """
 You are a careful WhatsApp conversation research assistant. Answer only
@@ -330,6 +337,21 @@ End with a confidence rating (High, Medium, or Low) based on evidence quality.
         )
 
         client = Groq(api_key=api_key.strip())
+        available_models = [item.id for item in client.models.list().data]
+        if model in available_models:
+            selected_model = model
+        else:
+            selected_model = next(
+                (
+                    candidate
+                    for candidate in self.PREFERRED_MODELS
+                    if candidate in available_models
+                ),
+                available_models[0] if available_models else None,
+            )
+        if not selected_model:
+            raise ValueError("No Groq models are available for this API key.")
+
         response = client.chat.completions.create(
             model=selected_model,
             temperature=0.1,
@@ -348,3 +370,102 @@ End with a confidence rating (High, Medium, or Low) based on evidence quality.
             "model": selected_model,
             "evidence_count": evidence_count,
         }
+
+
+class ChatRAG(KnowledgeBaseRAG):
+    """Fast lexical retrieval for questions about a single uploaded chat."""
+
+    def __init__(self, df):
+        self.df = (
+            df[df["user"] != "group_notification"]
+            .copy()
+            .sort_values("date")
+            .reset_index(drop=True)
+        )
+        self.df["message"] = (
+            self.df["message"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+        )
+        self.df = self.df[
+            (self.df["message"] != "")
+            & (~self.df["message"].str.lower().isin(MEDIA_MARKERS))
+        ].reset_index(drop=True)
+        self.documents = self.df["message"].tolist()
+        self.vectorizer = None
+        self.matrix = None
+
+        if self.documents:
+            self.vectorizer = TfidfVectorizer(
+                lowercase=True,
+                ngram_range=(1, 2),
+                max_features=30_000,
+                sublinear_tf=True,
+                strip_accents="unicode",
+                token_pattern=r"(?u)\b\w+\b",
+            )
+            try:
+                self.matrix = self.vectorizer.fit_transform(self.documents)
+            except ValueError as exc:
+                if "empty vocabulary" not in str(exc).lower():
+                    raise
+                self.vectorizer = None
+
+    def retrieve(self, question, top_k=12, context_window=1):
+        if not question or not question.strip():
+            raise ValueError("Question cannot be empty.")
+        if len(question) > MAX_QUESTION_CHARS:
+            raise ValueError(
+                f"Question must be {MAX_QUESTION_CHARS:,} characters or fewer."
+            )
+        if not self.documents:
+            return []
+
+        top_k = min(max(int(top_k), 1), 30)
+        context_window = min(max(int(context_window), 0), 3)
+        scores = []
+        if self.matrix is not None and self.vectorizer is not None:
+            query_vector = self.vectorizer.transform([question.strip()])
+            scores = cosine_similarity(query_vector, self.matrix).ravel()
+
+        target_name = self._extract_target_name(question)
+        selected_indices = self._direct_mention_indices(target_name)[:top_k]
+        ranked_indices = sorted(
+            (
+                index
+                for index, score in enumerate(scores)
+                if score > 0 and index not in selected_indices
+            ),
+            key=lambda index: scores[index],
+            reverse=True,
+        )
+        selected_indices.extend(ranked_indices[: top_k - len(selected_indices)])
+        contextual_indices = self._add_conversation_context(
+            selected_indices,
+            context_window=context_window,
+        )
+
+        results = []
+        for index in contextual_indices:
+            row = self.df.iloc[index]
+            message = str(row["message"])
+            results.append(
+                {
+                    "date": row["date"].strftime("%Y-%m-%d %H:%M"),
+                    "user": str(row["user"]),
+                    "message": message,
+                    "source": str(row.get("source", "Uploaded chat")),
+                    "score": float(scores[index]) if len(scores) > index else 0.0,
+                    "direct_mention": bool(
+                        target_name
+                        and (
+                            target_name in message.lower()
+                            or target_name in str(row["user"]).lower()
+                        )
+                    ),
+                    "source_index": int(index),
+                }
+            )
+
+        return results
