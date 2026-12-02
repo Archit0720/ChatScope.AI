@@ -1,10 +1,15 @@
+import hashlib
 import html
 import os
+import threading
+from datetime import date
 
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
+from groq import APIConnectionError, APIStatusError, AuthenticationError, RateLimitError
+from streamlit.errors import StreamlitSecretNotFoundError
 
 import helper
 import preprocessor
@@ -20,18 +25,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+MAX_CHAT_FILE_BYTES = 20 * 1024 * 1024
 PRIMARY = "#6D28D9"
-SECONDARY = "#8B5CF6"
 TEXT = "#251B36"
 MUTED = "#746B82"
 BORDER = "#E9E3F1"
-PURPLE_SCALE = [
-    [0.0, "#F5F0FF"],
-    [0.25, "#E9DFFF"],
-    [0.5, "#C4B5FD"],
-    [0.75, "#8B5CF6"],
-    [1.0, "#5B21B6"],
-]
 CHART_BLUE = "#2563EB"
 CHART_CYAN = "#06B6D4"
 
@@ -40,23 +38,21 @@ HEATMAP_SCALE = "Viridis"
 USER_SCALE = "Turbo"
 WORDS_SCALE = "Tealgrn"
 
-st.markdown(
+st.html(
     """
     <style>
-    .stApp {
-        background: #FBFAFD;
-        color: #251B36;
+    @keyframes rise-in {
+        from { opacity: 0; transform: translateY(8px); }
+        to { opacity: 1; transform: translateY(0); }
     }
 
-    .block-container {
-        max-width: 1450px;
-        padding-top: 1.5rem;
-        padding-bottom: 3rem;
-    }
-
-    [data-testid="stSidebar"] {
-        background: #FFFFFF;
-        border-right: 1px solid #E9E3F1;
+    @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            scroll-behavior: auto !important;
+            transition-duration: 0.01ms !important;
+        }
     }
 
     .hero {
@@ -66,6 +62,7 @@ st.markdown(
         border-radius: 24px;
         background: linear-gradient(125deg, #FFFFFF 0%, #F8F4FF 60%, #EFE7FF 100%);
         box-shadow: 0 12px 35px rgba(64, 38, 101, 0.07);
+        animation: rise-in 450ms ease-out both;
     }
 
     .hero-badge {
@@ -103,6 +100,13 @@ st.markdown(
         border-radius: 18px;
         background: #FFFFFF;
         box-shadow: 0 7px 22px rgba(55, 31, 84, 0.045);
+        transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease;
+    }
+
+    .metric-card:hover {
+        transform: translateY(-3px);
+        border-color: #B9A1EF;
+        box-shadow: 0 12px 30px rgba(109, 40, 217, 0.12), 0 0 18px rgba(6, 182, 212, 0.08);
     }
 
     .metric-label {
@@ -131,7 +135,8 @@ st.markdown(
         border-left: 5px solid #6D28D9;
         border-radius: 17px;
         background: linear-gradient(135deg, #FFFFFF, #F9F6FF);
-        box-shadow: 0 9px 28px rgba(68, 38, 110, 0.07);
+        box-shadow: 0 9px 28px rgba(68, 38, 110, 0.07), 0 0 22px rgba(109, 40, 217, 0.08);
+        animation: rise-in 320ms ease-out both;
     }
 
     .answer-label {
@@ -164,32 +169,34 @@ st.markdown(
         text-align: center;
     }
 
-    div[data-testid="stTabs"] button {
-        font-weight: 650;
-    }
-
-    div[data-testid="stExpander"] {
-        border: 1px solid #E9E3F1;
-        border-radius: 14px;
-        background: #FFFFFF;
-    }
-
-    .stButton > button {
+    .st-key-generate-answer button {
         min-height: 2.7rem;
         border: 1px solid #6D28D9;
         border-radius: 11px;
         background: #6D28D9;
         color: #FFFFFF;
         font-weight: 680;
+        transition:
+            transform 160ms ease,
+            box-shadow 160ms ease,
+            background 160ms ease;
     }
 
-    .stButton > button:hover {
+    .st-key-generate-answer button:hover {
+        transform: translateY(-1px);
         border-color: #5B21B6;
         background: #5B21B6;
         color: #FFFFFF;
+        box-shadow: 0 5px 18px rgba(109, 40, 217, 0.28);
     }
 
-    .stDownloadButton > button {
+    .st-key-generate-answer button:focus-visible,
+    .st-key-download-filtered-results button:focus-visible {
+        outline: 3px solid rgba(6, 182, 212, 0.55);
+        outline-offset: 2px;
+    }
+
+    .st-key-download-filtered-results button {
         min-height: 2.6rem;
         border: 1px solid #D5C7ED;
         border-radius: 11px;
@@ -198,12 +205,12 @@ st.markdown(
         font-weight: 650;
     }
 
-    #MainMenu, footer {
-        visibility: hidden;
+    .st-key-download-filtered-results button:hover {
+        border-color: #B9A1EF;
+        box-shadow: 0 0 16px rgba(109, 40, 217, 0.12);
     }
     </style>
-    """,
-    unsafe_allow_html=True,
+    """
 )
 
 
@@ -235,10 +242,59 @@ def style_chart(figure, height=380):
     return figure
 
 
-def safe_available_models(rag, api_key):
-    if hasattr(rag, "get_available_models"):
-        return rag.get_available_models(api_key)
-    return []
+class SharedKeyUsageLimiter:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._day = date.today()
+        self._requests_today = 0
+
+    def reserve(self, daily_limit):
+        with self._lock:
+            today = date.today()
+            if today != self._day:
+                self._day = today
+                self._requests_today = 0
+
+            if self._requests_today >= daily_limit:
+                return False
+
+            self._requests_today += 1
+            return True
+
+    def requests_today(self):
+        with self._lock:
+            if date.today() != self._day:
+                self._day = date.today()
+                self._requests_today = 0
+            return self._requests_today
+
+
+@st.cache_resource
+def get_shared_key_limiter():
+    return SharedKeyUsageLimiter()
+
+
+def configured_secret(name, default=""):
+    value = os.getenv(name)
+    if value:
+        return value.strip()
+
+    try:
+        return str(st.secrets.get(name, default) or default).strip()
+    except StreamlitSecretNotFoundError:
+        return default
+
+
+def configured_limit(name, default):
+    value = configured_secret(name, str(default))
+    try:
+        limit = int(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive whole number.") from exc
+
+    if limit < 1:
+        raise ValueError(f"{name} must be a positive whole number.")
+    return limit
 
 
 st.markdown(
@@ -254,6 +310,11 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+shared_key = configured_secret("GROQ_API_KEY")
+shared_session_limit = configured_limit("SHARED_KEY_SESSION_LIMIT", 5)
+shared_daily_limit = configured_limit("SHARED_KEY_DAILY_LIMIT", 100)
+shared_key_limiter = get_shared_key_limiter()
 
 with st.sidebar:
     st.markdown("## ChatScope AI")
@@ -274,15 +335,42 @@ with st.sidebar:
 
     st.divider()
 
-    groq_key = st.text_input(
-        "Groq API key",
-        value=os.getenv("GROQ_API_KEY", ""),
-        type="password",
-        help="Required only for AI-generated answers.",
-    )
+    if shared_key:
+        key_source = st.radio(
+            "AI key",
+            ["App-provided key", "Use my own key"],
+            horizontal=True,
+            help="The app key has fair-use limits; your own key is never stored by the app.",
+        )
+    else:
+        key_source = "Use my own key"
+        st.info("Add a Groq key here or configure GROQ_API_KEY for the deployment.")
+
+    if key_source == "Use my own key":
+        groq_key = st.text_input(
+            "Your Groq API key",
+            type="password",
+            key="personal_groq_key",
+            help="Used only for your requests in this browser session.",
+        )
+        using_shared_key = False
+    else:
+        groq_key = shared_key
+        using_shared_key = True
+        session_calls = int(st.session_state.get("shared_key_calls", 0))
+        st.caption(
+            f"Shared key allowance: "
+            f"{max(0, shared_session_limit - session_calls)}/{shared_session_limit} "
+            f"requests left this session."
+        )
+        st.caption(
+            f"Deployment daily cap: "
+            f"{max(0, shared_daily_limit - shared_key_limiter.requests_today())}/"
+            f"{shared_daily_limit} requests left."
+        )
 
     st.caption(
-        "Analytics and retrieval run locally. Only retrieved evidence is sent to Groq when you request an answer."
+        "Indexing and retrieval run locally. Only the question and selected evidence are sent to Groq when you ask for an answer."
     )
 
 if uploaded_file is None:
@@ -300,10 +388,17 @@ if uploaded_file is None:
     )
     st.stop()
 
+raw_bytes = uploaded_file.getvalue()
+if len(raw_bytes) > MAX_CHAT_FILE_BYTES:
+    st.error("This chat export is larger than the 20 MB upload limit.")
+    st.stop()
+
+upload_fingerprint = hashlib.sha256(raw_bytes).hexdigest()
+
 try:
-    raw_chat = uploaded_file.getvalue().decode("utf-8-sig")
+    raw_chat = raw_bytes.decode("utf-8-sig")
 except UnicodeDecodeError:
-    raw_chat = uploaded_file.getvalue().decode("latin-1")
+    raw_chat = raw_bytes.decode("latin-1")
 
 df = preprocessor.preprocess(raw_chat, day_first=day_first)
 
@@ -417,7 +512,11 @@ with overview_tab:
                 fillcolor="rgba(139, 92, 246, 0.16)",
                 hovertemplate="<b>%{x}</b><br>Messages: %{y:,}<extra></extra>",
             )
-            st.plotly_chart(style_chart(figure), use_container_width=True)
+            st.plotly_chart(
+                style_chart(figure),
+                width="stretch",
+                alt="Monthly message volume across the selected period",
+            )
 
     with right:
         if not daily.empty:
@@ -436,7 +535,11 @@ with overview_tab:
                 ),
                 hovertemplate="<b>%{x}</b><br>Messages: %{y:,}<extra></extra>",
             )
-            st.plotly_chart(style_chart(figure), use_container_width=True)
+            st.plotly_chart(
+                style_chart(figure),
+                width="stretch",
+                alt="Daily message counts across the selected period",
+            )
 
     weekday = (
         helper.week_activity_map(selected_user, df_view)
@@ -457,7 +560,11 @@ with overview_tab:
             color_continuous_scale=BLUES_SCALE,
         )
         figure.update_layout(coloraxis_showscale=False)
-        st.plotly_chart(style_chart(figure), use_container_width=True)
+        st.plotly_chart(
+            style_chart(figure),
+            width="stretch",
+            alt="Message activity by weekday",
+        )
 
     with right:
         figure = px.bar(
@@ -469,7 +576,11 @@ with overview_tab:
             color_continuous_scale="Viridis",
         )
         figure.update_layout(coloraxis_showscale=False)
-        st.plotly_chart(style_chart(figure), use_container_width=True)
+        st.plotly_chart(
+            style_chart(figure),
+            width="stretch",
+            alt="Message activity by hour of day",
+        )
 
     heatmap = helper.activity_heatmap(selected_user, df_view)
     if not heatmap.empty:
@@ -486,7 +597,11 @@ with overview_tab:
             )
         )
         figure.update_layout(title="Weekly activity heatmap")
-        st.plotly_chart(style_chart(figure, height=430), use_container_width=True)
+        st.plotly_chart(
+            style_chart(figure, height=430),
+            width="stretch",
+            alt="Message activity by weekday and hour",
+        )
 
     busiest_day, busiest_count = helper.busiest_date(selected_user, df_view)
     streak = helper.conversation_streak(scoped_df)
@@ -540,7 +655,11 @@ with participants_tab:
                     "Words: %{customdata[2]:,}<extra></extra>"
                 )
             )
-            st.plotly_chart(style_chart(figure, height=500), use_container_width=True)
+            st.plotly_chart(
+                style_chart(figure, height=500),
+                width="stretch",
+                alt="Most active participants ranked by message count",
+            )
 
             display_df = participant_df.rename(
                 columns={
@@ -551,7 +670,12 @@ with participants_tab:
                     "contribution_percent": "Contribution %",
                 }
             )
-            st.dataframe(display_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                display_df,
+                width="stretch",
+                hide_index=True,
+                alt="Message, word, and active-day totals for each participant",
+            )
 
 with language_tab:
     common_words = helper.most_common_words(selected_user, df_view, limit=25)
@@ -572,7 +696,11 @@ with language_tab:
                 color_continuous_scale=WORDS_SCALE,
             )
             figure.update_layout(coloraxis_showscale=False)
-            st.plotly_chart(style_chart(figure, height=620), use_container_width=True)
+            st.plotly_chart(
+                style_chart(figure, height=620),
+                width="stretch",
+                alt="Most frequently used meaningful words",
+            )
 
     with right:
         wordcloud = helper.create_wordcloud(selected_user, df_view)
@@ -580,7 +708,11 @@ with language_tab:
             st.info("Not enough meaningful text is available for a word cloud.")
         else:
             st.markdown("### Conversation word cloud")
-            st.image(wordcloud.to_array(), use_container_width=True)
+            st.image(
+                wordcloud.to_array(),
+                width="stretch",
+                alt="Word cloud showing frequently used meaningful words",
+            )
             st.caption("Common filler words, links and media notifications are excluded.")
 
 with explorer_tab:
@@ -645,9 +777,10 @@ with explorer_tab:
 
     st.dataframe(
         display_results,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         height=520,
+        alt="Messages matching the selected participant, date, and search filters",
     )
 
     st.download_button(
@@ -655,22 +788,24 @@ with explorer_tab:
         data=results.to_csv(index=False).encode("utf-8"),
         file_name="chatscope_filtered_messages.csv",
         mime="text/csv",
-        use_container_width=True,
+        width="stretch",
+        key="download-filtered-results",
     )
 
 with ai_tab:
-    st.subheader("Ask questions about the conversation")
+    st.subheader("Ask your conversation")
     st.caption(
-        "Relevant messages are retrieved locally. Groq receives the supporting evidence and creates a grounded answer with citations."
+        "Workflow: local indexing → Chroma retrieval → Groq answer with evidence citations."
     )
 
     question = st.text_area(
         "Your question",
         placeholder="For example: Who is Aashish based on this conversation?",
         height=125,
+        max_chars=2_000,
     )
 
-    ai_controls = st.columns([1, 1, 2])
+    ai_controls = st.columns([1, 1, 1.5, 1.7])
 
     with ai_controls[0]:
         evidence_depth = st.slider(
@@ -689,76 +824,164 @@ with ai_tab:
         )
 
     with ai_controls[2]:
+        model_name = st.selectbox(
+            "Groq model",
+            options=ChatRAG.PREFERRED_MODELS,
+            index=0,
+            help="If Groq has retired a model, select another available model.",
+        )
+
+    with ai_controls[3]:
         st.write("")
         st.write("")
         generate_answer = st.button(
             "Generate grounded answer",
             type="primary",
-            use_container_width=True,
+            width="stretch",
+            key="generate-answer",
         )
 
     if generate_answer:
         if not question.strip():
             st.warning("Enter a question before generating an answer.")
         elif not groq_key.strip():
-            st.warning("Add your Groq API key in the sidebar.")
+            st.warning("Select the app key or add your own Groq API key in the sidebar.")
+        elif (
+            using_shared_key
+            and int(st.session_state.get("shared_key_calls", 0))
+            >= shared_session_limit
+        ):
+            st.warning(
+                "The shared-key session allowance is used up. Switch to your own Groq key in the sidebar."
+            )
+        elif using_shared_key and (
+            shared_key_limiter.requests_today() >= shared_daily_limit
+        ):
+            st.warning(
+                "The deployment's shared-key daily cap has been reached. Switch to your own Groq key."
+            )
         else:
             try:
-                with st.spinner("Retrieving relevant conversation context..."):
-                    rag = ChatRAG(scoped_df)
+                rag_cache_key = (
+                    upload_fingerprint,
+                    day_first,
+                    selected_user,
+                    str(start_date),
+                    str(end_date),
+                )
+
+                with st.status("Preparing your private search...", expanded=True) as status:
+                    if st.session_state.get("rag_cache_key") != rag_cache_key:
+                        status.write("Embedding chat messages locally...")
+                        st.session_state["chat_rag"] = ChatRAG(scoped_df)
+                        st.session_state["rag_cache_key"] = rag_cache_key
+
+                    rag = st.session_state["chat_rag"]
+                    status.write("Finding supporting messages...")
                     contexts = rag.retrieve(
                         question=question,
                         top_k=evidence_depth,
                         context_window=context_window,
                     )
 
-                if not contexts:
-                    st.info("No relevant evidence was found for this question.")
-                else:
-                    with st.spinner("Synthesizing a grounded answer..."):
+                    if not contexts:
+                        status.update(
+                            label="No supporting evidence found",
+                            state="complete",
+                            expanded=False,
+                        )
+                        st.info(
+                            "No supporting messages were found in this chat and filter range."
+                        )
+                    else:
+                        if using_shared_key:
+                            if not shared_key_limiter.reserve(shared_daily_limit):
+                                status.update(
+                                    label="Shared-key daily cap reached",
+                                    state="complete",
+                                    expanded=False,
+                                )
+                                st.warning(
+                                    "The deployment's shared-key daily cap has been reached. Switch to your own Groq key."
+                                )
+                                st.stop()
+                            st.session_state["shared_key_calls"] = (
+                                int(st.session_state.get("shared_key_calls", 0)) + 1
+                            )
+
+                        status.write("Generating a cited answer with Groq...")
                         result = rag.answer(
                             question=question,
                             contexts=contexts,
                             api_key=groq_key,
+                            model=model_name,
+                        )
+                        status.update(
+                            label="Grounded answer ready",
+                            state="complete",
+                            expanded=False,
                         )
 
-                    if isinstance(result, dict):
-                        answer_text = result.get("answer", "")
-                        model_name = result.get("model", "Automatically selected")
-                        evidence_count = result.get("evidence_count", len(contexts))
-                    else:
-                        answer_text = str(result)
-                        model_name = "Automatically selected"
-                        evidence_count = len(contexts)
+                        answer_text = result["answer"]
+                        evidence_count = result["evidence_count"]
+                        safe_answer = html.escape(answer_text).replace("\n", "<br>")
+                        safe_model = html.escape(str(result["model"]))
 
-                    safe_answer = html.escape(answer_text).replace("\n", "<br>")
-                    safe_model = html.escape(str(model_name))
-
-                    st.markdown(
-                        f"""
-                        <div class="answer-card">
-                            <div class="answer-label">Grounded answer</div>
-                            <div class="answer-body">{safe_answer}</div>
-                            <div class="answer-meta">
-                                Model: {safe_model} &nbsp;·&nbsp;
-                                Evidence messages: {evidence_count}
+                        st.markdown(
+                            f"""
+                            <div class="answer-card">
+                                <div class="answer-label">Grounded answer</div>
+                                <div class="answer-body">{safe_answer}</div>
+                                <div class="answer-meta">
+                                    Model: {safe_model} &nbsp;·&nbsp;
+                                    Evidence messages: {evidence_count}
+                                </div>
                             </div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+                        with st.expander("View supporting evidence", expanded=False):
+                            for number, item in enumerate(contexts, start=1):
+                                if item["direct_mention"]:
+                                    relevance = "direct name match"
+                                elif item["score"] is None:
+                                    relevance = "conversation context"
+                                else:
+                                    relevance = (
+                                        f"relevance {float(item['score']):.0%}"
+                                    )
+                                st.markdown(
+                                    f"**[{number}] {item['date']} · {item['user']}** "
+                                    f"· {relevance}"
+                                )
+                                st.write(item["message"])
+                                if number < len(contexts):
+                                    st.divider()
+
+            except RateLimitError:
+                if using_shared_key:
+                    st.error(
+                        "Groq has rate-limited the app key. Switch to your own Groq key in the sidebar, or try again later."
                     )
-
-                    with st.expander("View supporting evidence", expanded=False):
-                        for number, item in enumerate(contexts, start=1):
-                            st.markdown(
-                                f"**[{number}] {item['date']} · {item['user']}**"
-                            )
-                            st.write(item["message"])
-                            if number < len(contexts):
-                                st.divider()
-
-            except Exception as exc:
-                st.error(f"Groq request failed: {exc}")
+                else:
+                    st.error(
+                        "Groq has rate-limited your key. Check your Groq account limits and try again later."
+                    )
+            except AuthenticationError:
+                st.error(
+                    "Groq rejected this API key. Check the key or switch key sources in the sidebar."
+                )
+            except APIConnectionError:
+                st.error(
+                    "Could not connect to Groq. Check your connection and try again."
+                )
+            except APIStatusError as exc:
+                st.error(
+                    f"Groq returned HTTP {exc.status_code}. Check the selected model and key access."
+                )
+            except ValueError as exc:
+                st.error(str(exc))
 
 st.write("")
 st.divider()

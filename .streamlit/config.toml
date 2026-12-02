@@ -1,0 +1,16 @@
+[server]
+maxUploadSize = 20
+
+[theme]
+base = "light"
+primaryColor = "#6D28D9"
+backgroundColor = "#FBFAFD"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#251B36"
+linkColor = "#5B21B6"
+borderColor = "#E9E3F1"
+baseRadius = "medium"
+buttonRadius = "medium"
+font = "sans-serif"
+paddingTop = "1.5rem"
+paddingBottom = "3rem"

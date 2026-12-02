@@ -1,215 +1,98 @@
-🚀 ChatScope AI
+# ChatScope AI
 
-ChatScope AI is an intelligent WhatsApp Chat Analyzer built with Streamlit, featuring detailed chat analytics, local semantic search, TF-IDF-based retrieval, and optional AI-powered insights using Groq LLMs.
+ChatScope AI turns a WhatsApp text export into an interactive analytics
+dashboard and a private, evidence-grounded chat assistant.
 
-Transform exported WhatsApp conversations into actionable insights, discover conversation patterns, explore participant behavior, and chat with your chat history using Retrieval-Augmented Generation (RAG).
+## What it does
 
-✨ Features
-📊 Advanced Chat Analytics
-Total messages, words, media, and links
-Most active users analysis
-Daily and monthly activity trends
-Busiest days and hours
-Conversation heatmaps
-Emoji usage statistics
-Message frequency visualizations
-☁️ Word Cloud Generation
-Most frequently used words
-Stopword removal support
-Beautiful word cloud visualization
-🔍 Semantic Chat Search
-Local TF-IDF retrieval engine
-Search conversations using natural language queries
-No external API required
-Fast and privacy-friendly
-🤖 AI-Powered Chat Assistant (Optional)
-Powered by Groq LLMs
-Ask questions about your chat history
-Summarization of conversations
-Context-aware responses using retrieved chat messages
-🔒 Privacy First
-Runs entirely on your machine
-Chat data never leaves your system
-Analytics and retrieval work completely offline
-Groq integration is optional
-⚡ Free by Default
-Core analytics: ✅ Free
-Word clouds: ✅ Free
-Search & retrieval: ✅ Free
-Chat exploration: ✅ Free
-AI summaries: Optional Groq API
-🏗️ Tech Stack
-Category	TechnologyFrontend	Streamlit
-Language	Python
-Retrieval	TF-IDF
-NLP	NLTK
-Visualization	Matplotlib, Seaborn, Plotly
-Word Clouds	WordCloud
-AI (Optional)	Groq API
-Data Processing	Pandas
-📸 Key Use Cases
-Personal Analytics
+- Explore message, participant, timeline, language, and activity insights.
+- Search and filter messages, then download the filtered results as CSV.
+- Ask questions in natural language and inspect the messages used to answer.
+- Run embeddings and vector retrieval locally; no hosted vector database is
+  required.
 
-Understand your messaging habits, activity patterns, and communication style.
+## RAG pipeline
 
-Group Chat Insights
+1. The uploaded TXT export is parsed and filtered in the app session.
+2. Messages are split into overlapping chunks and embedded locally with the
+   Apache-2.0 multilingual `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
+   model through FastEmbed.
+3. ChromaDB stores the vectors in an in-memory, per-session collection and
+   retrieves relevant messages with cosine similarity.
+4. Only the question and selected evidence are sent to Groq when an answer is
+   requested. The model is instructed to cite evidence, treat chat messages as
+   untrusted data, and say when the evidence is insufficient.
 
-Analyze engagement levels, active participants, and discussion trends.
+The approximately 220 MB embedding model downloads on first use and is cached
+by FastEmbed/Streamlit. Chat messages and vectors are not written to a shared
+persistent database. As with any hosted app, the uploaded export is present in
+the Streamlit server's memory for the duration of the session.
 
-Chat Search Engine
+## Run locally
 
-Instantly retrieve relevant messages from large conversations.
+Use Python 3.10 or newer.
 
-AI Chat Memory
-
-Ask questions like:
-
-"What did we discuss about the internship project?"
-
-"Summarize conversations from January."
-
-"Who talks the most in this group?"
-
-"What were the key decisions made?"
-
-🚀 Installation
-Clone Repository
-Shell
-1
-git clone https://github.com/your-username/chatscope-ai.git
-2
-cd chatscope-ai
-Show more lines
-Create Virtual Environment
-PowerShell
-PowerShell
-1
-python -m venv venv
-2
-.\venv\Scripts\Activate.ps1
-Show more lines
-Install Dependencies
-PowerShell
-1
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-Show more lines
-Configure Environment
-PowerShell
-1
 Copy-Item .env.example .env
-Show more lines
-
-Add your Groq API key inside .env:
-
-PowerShell
-env isn’t fully supported. Syntax highlighting is based on PowerShell.
-1
-GROQ_API_KEY=your_api_key_here
-Show more lines
-
-You can also provide the API key directly from the app sidebar.
-
-Run Application
-PowerShell
-1
 streamlit run app.py
-Show more lines
-📂 Exporting WhatsApp Chats
-Open WhatsApp
-Select any chat or group
-Click Export Chat
-Choose Without Media
-Save the .txt file
-Upload it into ChatScope AI
-🧠 How Retrieval Works
+```
 
-ChatScope AI uses a lightweight local Retrieval-Augmented Generation (RAG) pipeline:
+Add your Groq key to `.env` for local development:
 
-Plain Text
-1
-WhatsApp Chat
-2
-│
-3
-▼
-4
-Text Cleaning
-5
-│
-6
-▼
-7
-TF-IDF Vectorization
-8
-│
-9
-▼
-10
-Similarity Search
-11
-│
-12
-▼
-13
-Relevant Messages
-14
-│
-15
-▼
-16
-(Optional)
-17
-Groq LLM Response
-Show more lines
+```dotenv
+GROQ_API_KEY=your_groq_api_key
+SHARED_KEY_SESSION_LIMIT=5
+SHARED_KEY_DAILY_LIMIT=100
+```
 
-This approach keeps search fast, inexpensive, and privacy-friendly.
+The app also lets a visitor enter their own Groq API key. It is held in that
+browser session and is not saved by ChatScope AI. Never commit `.env` or paste a
+real key into source control.
 
-🔐 Security & Privacy
-No data is stored permanently.
-Chat files remain local to your machine.
-No third-party database required.
-Groq API is only used when explicitly enabled.
-Never commit your .env file to GitHub.
+## Deploy to Streamlit Community Cloud
 
-Add the following to .gitignore:
+1. Push the project to a GitHub repository.
+2. Create a Streamlit Community Cloud app pointing to `app.py`.
+3. Add deployment secrets in **App settings → Secrets**:
 
-.ignore
-1
-.env
-2
-venv/
-3
-__pycache__/
-4
-.streamlit/
-Show more lines
-🎯 Future Roadmap
- Hybrid Search (TF-IDF + Embeddings)
- Multi-chat analysis
- Sentiment analysis
- Relationship insights
- Topic modeling
- PDF report export
- Advanced RAG with vector database
- Voice-based chat interaction
-🤝 Contributing
+   ```toml
+   GROQ_API_KEY = "your_groq_api_key"
+   SHARED_KEY_SESSION_LIMIT = "5"
+   SHARED_KEY_DAILY_LIMIT = "100"
+   ```
 
-Contributions, feature requests, and suggestions are welcome.
+4. Deploy. The first AI request downloads and initializes the local embedding
+   model, so allow extra time for the initial indexing step.
 
-Fork the repository
-Create a feature branch
-Commit changes
-Submit a Pull Request
-⭐ Why ChatScope AI?
+The app must be able to download the public model over HTTPS on first use. If
+initialization fails, check outbound network access and the host's trusted
+certificate configuration.
 
-Most WhatsApp analyzers stop at basic charts.
+Visitors using the deployment key are limited per browser session and by a
+deployment-wide daily request cap. The default limits are 5 requests per
+session and 100 requests per day; configure them with the secrets above. If
+Groq rate-limits the deployment key or either app limit is reached, a visitor
+can switch to their own key in the sidebar.
 
-ChatScope AI combines Analytics + Search + RAG + AI Insights into a single privacy-friendly application that helps you understand and interact with your chat history in a smarter way.
+The daily counter is in process memory and resets when the app restarts or at
+the next local date boundary. This protects a small single-instance deployment
+from casual overuse; it is not an identity-backed quota and should not be
+treated as a billing or abuse-prevention boundary. For enforceable per-user
+limits or multi-replica hosting, add authentication and a shared rate-limit
+store before exposing a shared key publicly.
 
-👨‍💻 Author
-Archit Dogra
+## Privacy
 
-AI Engineer | Agentic AI Developer | Full Stack AI Enthusiast
+- Parsing, analytics, embeddings, and vector search run in the app process.
+- Chroma uses an ephemeral in-memory collection for each browser session.
+- Groq is called only after a visitor asks a question; only the question and
+  retrieved evidence are sent for generation.
+- A visitor can use their own Groq key instead of the deployment key.
 
-GitHub: Archit0720
-LinkedIn: ad0720
+## Tech stack
+
+Python, Streamlit, Pandas, Plotly, ChromaDB, FastEmbed, multilingual MiniLM
+embeddings, and the Groq API.
