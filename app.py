@@ -14,7 +14,13 @@ from streamlit.errors import StreamlitSecretNotFoundError
 
 import helper
 import preprocessor
-from rag import ChatRAG, KnowledgeBaseRAG
+from auth import require_authenticated_user
+from rag import (
+    ChatRAG,
+    KnowledgeBaseRAG,
+    delete_knowledge_base,
+    list_knowledge_bases,
+)
 
 
 load_dotenv()
@@ -325,10 +331,20 @@ def decode_chat(data):
         return data.decode("latin-1")
 
 
-def build_knowledge_dataframe(primary_name, primary_bytes, extra_files, day_first):
-    uploads = [(primary_name, primary_bytes)]
-    seen_fingerprints = {hashlib.sha256(primary_bytes).hexdigest()}
-    total_bytes = len(primary_bytes)
+def build_knowledge_dataframe(
+    primary_name,
+    primary_bytes,
+    extra_files,
+    day_first,
+    primary_df=None,
+):
+    uploads = [] if primary_df is not None else [(primary_name, primary_bytes)]
+    seen_fingerprints = (
+        set()
+        if primary_df is not None
+        else {hashlib.sha256(primary_bytes).hexdigest()}
+    )
+    total_bytes = 0 if primary_df is not None else len(primary_bytes)
 
     for uploaded in extra_files or []:
         contents = uploaded.getvalue()
@@ -343,12 +359,25 @@ def build_knowledge_dataframe(primary_name, primary_bytes, extra_files, day_firs
             seen_fingerprints.add(fingerprint)
             total_bytes += len(contents)
 
-    if len(uploads) > 5:
+    frames = [primary_df.copy()] if primary_df is not None else []
+    if primary_df is not None:
+        total_bytes += sum(
+            len(message.encode("utf-8"))
+            for message in primary_df["message"].fillna("").astype(str)
+        )
+        primary_source_count = (
+            int(primary_df["source"].nunique())
+            if "source" in primary_df
+            else 1
+        )
+    else:
+        primary_source_count = 0
+
+    if primary_source_count + len(uploads) > 5:
         raise ValueError("A knowledge base can include up to 5 unique chat exports.")
     if total_bytes > 50 * 1024 * 1024:
         raise ValueError("A knowledge base cannot exceed 50 MB total.")
 
-    frames = []
     for name, contents in uploads:
         parsed = preprocessor.preprocess(decode_chat(contents), day_first=day_first)
         if parsed.empty:
@@ -373,6 +402,14 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+authenticated_user = require_authenticated_user(configured_secret)
+user_id = authenticated_user["id"]
+try:
+    saved_knowledge_bases = list_knowledge_bases(user_id)
+except RuntimeError as exc:
+    st.error(str(exc))
+    st.stop()
+
 shared_key = configured_secret("GROQ_API_KEY")
 shared_session_limit = configured_limit("SHARED_KEY_SESSION_LIMIT", 5)
 shared_daily_limit = configured_limit("SHARED_KEY_DAILY_LIMIT", 100)
@@ -388,6 +425,18 @@ with st.sidebar:
         type=["txt"],
         help="Export the chat without media and upload the TXT file.",
     )
+
+    selected_saved_base = None
+    if saved_knowledge_bases:
+        selected_saved_base = st.selectbox(
+            "Or open a saved knowledge base",
+            options=saved_knowledge_bases,
+            format_func=lambda item: (
+                f"{item['name']} · {item['messages']:,} messages"
+            ),
+            key="saved_knowledge_base",
+            help="Saved knowledge bases remain available across sign-ins.",
+        )
 
     day_first = st.toggle(
         "Use DD/MM/YYYY dates",
@@ -435,7 +484,7 @@ with st.sidebar:
         "Indexing and retrieval run locally. Only the question and selected evidence are sent to Groq when you ask for an answer."
     )
 
-if uploaded_file is None:
+if uploaded_file is None and selected_saved_base is None:
     st.markdown(
         """
         <div class="empty-state">
@@ -450,25 +499,46 @@ if uploaded_file is None:
     )
     st.stop()
 
-raw_bytes = uploaded_file.getvalue()
-if len(raw_bytes) > MAX_CHAT_FILE_BYTES:
-    st.error("This chat export is larger than the 20 MB upload limit.")
-    st.stop()
+if uploaded_file is not None:
+    raw_bytes = uploaded_file.getvalue()
+    if len(raw_bytes) > MAX_CHAT_FILE_BYTES:
+        st.error("This chat export is larger than the 20 MB upload limit.")
+        st.stop()
 
-upload_fingerprint = hashlib.sha256(raw_bytes).hexdigest()
+    raw_chat = decode_chat(raw_bytes)
+    upload_fingerprint = hashlib.sha256(raw_bytes).hexdigest()
+    primary_source_name = uploaded_file.name
+    df = preprocessor.preprocess(raw_chat, day_first=day_first)
 
-try:
-    raw_chat = raw_bytes.decode("utf-8-sig")
-except UnicodeDecodeError:
-    raw_chat = raw_bytes.decode("latin-1")
-
-df = preprocessor.preprocess(raw_chat, day_first=day_first)
-
-if df.empty:
-    st.error("No messages were parsed. Check the export format and date setting.")
-    with st.expander("Preview uploaded content"):
-        st.code(raw_chat[:2500])
-    st.stop()
+    if df.empty:
+        st.error("No messages were parsed. Check the export format and date setting.")
+        with st.expander("Preview uploaded content"):
+            st.code(raw_chat[:2500])
+        st.stop()
+else:
+    raw_bytes = b""
+    primary_source_name = selected_saved_base["name"]
+    upload_fingerprint = f"saved:{selected_saved_base['id']}"
+    try:
+        saved_rag = KnowledgeBaseRAG(
+            user_id=user_id,
+            collection_name=selected_saved_base["id"],
+        )
+    except (RuntimeError, ValueError) as exc:
+        st.error(f"Could not open this saved knowledge base: {exc}")
+        st.stop()
+    df = saved_rag.df.copy()
+    dates = pd.to_datetime(df["date"])
+    df["date"] = dates
+    df["only_date"] = dates.dt.date
+    df["year"] = dates.dt.year
+    df["month_num"] = dates.dt.month
+    df["month"] = dates.dt.month_name()
+    df["day"] = dates.dt.day
+    df["day_name"] = dates.dt.day_name()
+    df["hour"] = dates.dt.hour
+    df["minute"] = dates.dt.minute
+    df["period"] = df["hour"].map(lambda hour: f"{hour:02d}-{(hour + 1) % 24:02d}")
 
 users = sorted(
     user
@@ -889,126 +959,131 @@ with ai_tab:
         knowledge_ready = True
     else:
         with st.container(border=True):
-            st.markdown("### Build a knowledge base")
+            st.markdown("### Your saved knowledge bases")
             st.write(
-                "Combine this chat with up to 4 other WhatsApp TXT exports, then ask questions "
-                "across all of them. The index is private to this browser session and is "
-                "discarded when the session ends."
+                "Saved bases are stored on Render's persistent disk and linked to your "
+                "signed-in account. Select one to ask questions again in a later session."
             )
 
-        knowledge_name = st.text_input(
-            "Knowledge base name",
-            value="My conversations",
-            max_chars=60,
-            key="knowledge_base_name",
-        )
-        extra_chat_files = st.file_uploader(
-            "Add more chat exports (optional)",
-            type=["txt"],
-            accept_multiple_files=True,
-            key="knowledge_base_uploads",
-            help="The uploaded chat is included automatically. Add up to 4 more exports.",
-        )
-        upload_signatures = [
-            hashlib.sha256(upload.getvalue()).hexdigest()
-            for upload in extra_chat_files or []
-        ]
-        knowledge_key = (
-            "knowledge-base",
-            upload_fingerprint,
-            tuple(upload_signatures),
-            day_first,
-            knowledge_name.strip(),
-        )
+        selected_knowledge_base = None
+        if saved_knowledge_bases:
+            selected_knowledge_base = st.selectbox(
+                "Select a knowledge base",
+                options=saved_knowledge_bases,
+                format_func=lambda item: (
+                    f"{item['name']} · {item['messages']:,} messages · "
+                    f"{len(item['sources'])} export(s)"
+                ),
+                key="knowledge-base-select",
+            )
+            st.caption(
+                "Sources: " + ", ".join(selected_knowledge_base["sources"])
+            )
+            confirm_delete = st.checkbox(
+                "I understand this permanently deletes the selected knowledge base.",
+                key="confirm-delete-knowledge-base",
+            )
+            if st.button(
+                "Delete selected knowledge base",
+                disabled=not confirm_delete,
+                key="delete-knowledge-base",
+            ):
+                delete_knowledge_base(user_id, selected_knowledge_base["id"])
+                st.session_state.pop("knowledge_base_rag", None)
+                st.session_state.pop("knowledge_base_rag_key", None)
+                st.rerun()
+        else:
+            st.info("You have no saved knowledge bases yet.")
 
-        build_col, clear_col = st.columns([1.2, 1])
-        with build_col:
+        with st.expander("Create a new knowledge base", expanded=not saved_knowledge_bases):
+            knowledge_name = st.text_input(
+                "Knowledge base name",
+                value="My conversations",
+                max_chars=60,
+                key="knowledge_base_name",
+            )
+            extra_chat_files = st.file_uploader(
+                "Add more chat exports (optional)",
+                type=["txt"],
+                accept_multiple_files=True,
+                key="knowledge_base_uploads",
+                help="The current chat or selected saved base is included automatically. Add up to 4 more exports.",
+            )
             build_knowledge_base = st.button(
-                "Build knowledge base",
+                "Build and save knowledge base",
                 type="primary",
                 width="stretch",
+                disabled=uploaded_file is None and selected_saved_base is None,
                 key="build-knowledge-base",
             )
-        with clear_col:
-            forget_knowledge_base = st.button(
-                "Forget this base",
-                width="stretch",
-                key="forget-knowledge-base",
-            )
 
-        if forget_knowledge_base:
-            st.session_state.pop("knowledge_base_rag", None)
-            st.session_state.pop("knowledge_base_key", None)
-            st.session_state.pop("knowledge_base_stats", None)
-            st.rerun()
+            if uploaded_file is None and selected_saved_base is None:
+                st.caption("Upload a chat export in the sidebar to create a saved base.")
 
-        if build_knowledge_base:
-            if not knowledge_name.strip():
-                st.error("Give your knowledge base a name before building it.")
-            elif len(extra_chat_files or []) > 4:
-                st.error("A knowledge base can include this chat and up to 4 more exports.")
-            else:
-                build_status = None
-                try:
-                    with st.status(
-                        "Creating your session knowledge base...",
-                        expanded=True,
-                    ) as build_status:
-                        build_status.write("Reading and combining the chat exports...")
-                        knowledge_df = build_knowledge_dataframe(
-                            uploaded_file.name,
-                            raw_bytes,
-                            extra_chat_files,
-                            day_first,
-                        )
-                        build_status.write(
-                            f"Embedding {len(knowledge_df):,} messages locally and indexing them in Chroma..."
-                        )
-                        knowledge_rag = KnowledgeBaseRAG(knowledge_df)
-                        st.session_state["knowledge_base_rag"] = knowledge_rag
-                        st.session_state["knowledge_base_key"] = knowledge_key
-                        st.session_state["knowledge_base_stats"] = {
-                            "name": knowledge_name.strip(),
-                            "messages": len(knowledge_rag.df),
-                            "sources": knowledge_rag.df["source"].nunique(),
-                        }
-                        build_status.update(
-                            label="Knowledge base is ready",
-                            state="complete",
-                            expanded=False,
-                        )
-                except (UnicodeDecodeError, ValueError) as exc:
-                    if build_status:
-                        build_status.update(
-                            label="Knowledge base could not be built",
-                            state="error",
-                            expanded=False,
-                        )
-                    st.error(str(exc))
-                except RuntimeError as exc:
-                    if build_status:
-                        build_status.update(
-                            label="Knowledge base could not be built",
-                            state="error",
-                            expanded=False,
-                        )
-                    st.error(str(exc))
+            if build_knowledge_base:
+                if not knowledge_name.strip():
+                    st.error("Give your knowledge base a name before building it.")
+                elif len(extra_chat_files or []) > 4:
+                    st.error("A knowledge base can include the current base and up to 4 more exports.")
+                else:
+                    build_status = None
+                    try:
+                        with st.status(
+                            "Creating your persistent knowledge base...",
+                            expanded=True,
+                        ) as build_status:
+                            build_status.write("Reading and combining the chat exports...")
+                            primary_df = (
+                                None
+                                if uploaded_file is not None
+                                else saved_rag.df
+                            )
+                            knowledge_df = build_knowledge_dataframe(
+                                primary_source_name,
+                                raw_bytes,
+                                extra_chat_files,
+                                day_first,
+                                primary_df=primary_df,
+                            )
+                            build_status.write(
+                                f"Embedding {len(knowledge_df):,} messages locally and saving them to Chroma..."
+                            )
+                            knowledge_rag = KnowledgeBaseRAG(
+                                knowledge_df,
+                                user_id=user_id,
+                                display_name=knowledge_name.strip(),
+                            )
+                            st.session_state["knowledge_base_rag"] = knowledge_rag
+                            st.session_state["knowledge_base_rag_key"] = (
+                                knowledge_rag.collection_name
+                            )
+                            build_status.update(
+                                label="Knowledge base saved",
+                                state="complete",
+                                expanded=False,
+                            )
+                        st.rerun()
+                    except (UnicodeDecodeError, ValueError, RuntimeError) as exc:
+                        if build_status:
+                            build_status.update(
+                                label="Knowledge base could not be saved",
+                                state="error",
+                                expanded=False,
+                            )
+                        st.error(str(exc))
 
-        knowledge_ready = (
-            st.session_state.get("knowledge_base_key") == knowledge_key
-            and "knowledge_base_rag" in st.session_state
+        knowledge_ready = selected_knowledge_base is not None
+        selected_rag_key = (
+            "knowledge-base",
+            user_id,
+            selected_knowledge_base["id"] if selected_knowledge_base else None,
         )
-        knowledge_stats = st.session_state.get("knowledge_base_stats", {})
         if knowledge_ready:
             st.success(
-                f"**{knowledge_stats.get('name', knowledge_name)}** is ready · "
-                f"{knowledge_stats.get('messages', 0):,} messages · "
-                f"{knowledge_stats.get('sources', 0):,} chat export(s)"
+                f"**{selected_knowledge_base['name']}** is saved · "
+                f"{selected_knowledge_base['messages']:,} messages · "
+                f"{len(selected_knowledge_base['sources'])} chat export(s)"
             )
-        elif "knowledge_base_rag" in st.session_state:
-            st.info("Your inputs changed. Rebuild the knowledge base to use the new chats.")
-
-        selected_rag_key = knowledge_key
 
     question = st.text_area(
         "Your question",
@@ -1082,6 +1157,20 @@ with ai_tab:
                     expanded=True,
                 ) as status:
                     if answer_mode == "Create a knowledge base":
+                        if (
+                            st.session_state.get("knowledge_base_rag_key")
+                            != selected_knowledge_base["id"]
+                        ):
+                            status.write("Opening your saved knowledge base...")
+                            st.session_state["knowledge_base_rag"] = (
+                                KnowledgeBaseRAG(
+                                    user_id=user_id,
+                                    collection_name=selected_knowledge_base["id"],
+                                )
+                            )
+                            st.session_state["knowledge_base_rag_key"] = (
+                                selected_knowledge_base["id"]
+                            )
                         rag = st.session_state["knowledge_base_rag"]
                     else:
                         if (

@@ -10,3 +10,4 @@ chromadb>=0.6
 fastembed>=0.5
 truststore>=0.9
 scikit-learn>=1.5
+supabase>=2.0

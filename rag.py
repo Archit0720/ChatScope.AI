@@ -1,8 +1,13 @@
+import hashlib
+import json
 import os
 import re
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 
 import chromadb
+import pandas as pd
 import truststore
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -33,6 +38,89 @@ MEDIA_MARKERS = {
     "document omitted",
     "gif omitted",
 }
+
+
+def _owner_hash(user_id):
+    return hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:24]
+
+
+@st.cache_resource(max_entries=2)
+def _get_persistent_chroma_client(persist_directory):
+    Path(persist_directory).mkdir(parents=True, exist_ok=True)
+    return chromadb.PersistentClient(path=persist_directory)
+
+
+def _collection_name_prefix(user_id):
+    return f"cs-{_owner_hash(user_id)[:12]}-"
+
+
+def _persistent_directory(configured_directory=None):
+    directory = configured_directory or os.getenv("CHROMA_PERSIST_DIRECTORY")
+    if not directory and os.getenv("RENDER"):
+        raise RuntimeError(
+            "Set CHROMA_PERSIST_DIRECTORY to the mounted Render disk path "
+            "(for example, /var/data/chroma) before saving knowledge bases."
+        )
+    return directory or ".chroma"
+
+
+def list_knowledge_bases(user_id, persist_directory=None):
+    if not user_id:
+        raise ValueError("A signed-in user is required to list knowledge bases.")
+
+    directory = _persistent_directory(persist_directory)
+    client = _get_persistent_chroma_client(directory)
+    prefix = _collection_name_prefix(user_id)
+    owner_hash = _owner_hash(user_id)
+    knowledge_bases = []
+
+    for collection_info in client.list_collections():
+        name = getattr(collection_info, "name", collection_info)
+        name = str(name)
+        if not name.startswith(prefix):
+            continue
+
+        collection = client.get_collection(name=name)
+        metadata = collection.metadata or {}
+        if (
+            metadata.get("owner_hash") != owner_hash
+            or metadata.get("status") != "ready"
+        ):
+            continue
+
+        try:
+            sources = json.loads(metadata.get("source_names", "[]"))
+        except (TypeError, json.JSONDecodeError):
+            sources = []
+        knowledge_bases.append(
+            {
+                "id": name,
+                "name": str(metadata.get("display_name", "Knowledge base")),
+                "messages": int(metadata.get("message_count", 0)),
+                "sources": sources,
+                "created_at": str(metadata.get("created_at", "")),
+            }
+        )
+
+    return sorted(
+        knowledge_bases,
+        key=lambda item: (item["created_at"], item["name"].casefold()),
+        reverse=True,
+    )
+
+
+def delete_knowledge_base(user_id, collection_name, persist_directory=None):
+    if not user_id:
+        raise ValueError("A signed-in user is required to delete a knowledge base.")
+    if not collection_name.startswith(_collection_name_prefix(user_id)):
+        raise ValueError("This knowledge base does not belong to the signed-in user.")
+
+    directory = _persistent_directory(persist_directory)
+    client = _get_persistent_chroma_client(directory)
+    collection = client.get_collection(name=collection_name)
+    if (collection.metadata or {}).get("owner_hash") != _owner_hash(user_id):
+        raise ValueError("This knowledge base does not belong to the signed-in user.")
+    client.delete_collection(name=collection_name)
 
 
 @st.cache_resource(max_entries=1, show_spinner="Loading multilingual embeddings...")
@@ -71,7 +159,7 @@ def _split_message(message):
 
 
 class KnowledgeBaseRAG:
-    """Private, per-session Chroma retrieval with local multilingual embeddings."""
+    """Persistent, user-scoped Chroma retrieval with local embeddings."""
 
     PREFERRED_MODELS = [
         "openai/gpt-oss-20b",
@@ -80,31 +168,120 @@ class KnowledgeBaseRAG:
         "llama-3.3-70b-versatile",
     ]
 
-    def __init__(self, df):
-        self.df = (
-            df[df["user"] != "group_notification"]
-            .copy()
-            .sort_values("date")
-            .reset_index(drop=True)
-        )
-        self.df["message"] = (
-            self.df["message"]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-        )
-        self.df = self.df[
-            (self.df["message"] != "")
-            & (~self.df["message"].str.lower().isin(MEDIA_MARKERS))
-        ].reset_index(drop=True)
+    def __init__(
+        self,
+        df=None,
+        user_id=None,
+        collection_name=None,
+        display_name="Knowledge base",
+    ):
+        opening_existing = collection_name is not None
+        self.owner_hash = _owner_hash(user_id) if user_id else "ephemeral"
+        if user_id:
+            persist_directory = _persistent_directory()
+            self.client = _get_persistent_chroma_client(persist_directory)
+        else:
+            self.client = chromadb.EphemeralClient()
+
+        if collection_name:
+            if not user_id:
+                raise ValueError("A signed-in user is required to open a saved base.")
+            self.collection = self.client.get_collection(name=collection_name)
+            if (self.collection.metadata or {}).get("owner_hash") != self.owner_hash:
+                raise ValueError(
+                    "This knowledge base does not belong to the signed-in user."
+                )
+            if (self.collection.metadata or {}).get("status") != "ready":
+                raise ValueError("This knowledge base is not ready to use.")
+            self.df = self._load_dataframe_from_collection()
+            self.embedding_model = None
+        else:
+            if df is None:
+                raise ValueError("Chat exports are required to create a knowledge base.")
+            self.df = (
+                df[df["user"] != "group_notification"]
+                .copy()
+                .sort_values("date")
+                .reset_index(drop=True)
+            )
+            self.df["message"] = (
+                self.df["message"]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+            )
+            self.df = self.df[
+                (self.df["message"] != "")
+                & (~self.df["message"].str.lower().isin(MEDIA_MARKERS))
+            ].reset_index(drop=True)
+            if self.df.empty:
+                raise ValueError("There are no messages to add to this knowledge base.")
+            self.embedding_model = _get_embedding_model()
+
+            if user_id:
+                collection_name = (
+                    f"{_collection_name_prefix(user_id)}{uuid.uuid4().hex[:20]}"
+                )
+            else:
+                collection_name = f"chatscope-{uuid.uuid4().hex}"
+            created_at = datetime.now(timezone.utc).isoformat()
+            self.collection = self.client.create_collection(
+                name=collection_name,
+                metadata={
+                    "hnsw:space": "cosine",
+                    "owner_hash": self.owner_hash,
+                    "display_name": str(display_name).strip() or "Knowledge base",
+                    "created_at": created_at,
+                    "message_count": len(self.df),
+                    "source_names": json.dumps(
+                        sorted(
+                            self.df.get(
+                                "source",
+                                pd.Series(["Uploaded chat"] * len(self.df)),
+                            )
+                            .astype(str)
+                            .unique()
+                            .tolist()
+                        )
+                    ),
+                    "status": "building",
+                },
+            )
+
+        self.collection_name = self.collection.name
         self.documents = self.df["message"].tolist()
-        self.embedding_model = _get_embedding_model()
-        self.client = chromadb.EphemeralClient()
-        self.collection = self.client.create_collection(
-            name=f"chatscope-{uuid.uuid4().hex}",
-            metadata={"hnsw:space": "cosine"},
-        )
-        self._index_documents()
+        if not opening_existing:
+            try:
+                self._index_documents()
+                metadata = dict(self.collection.metadata or {})
+                metadata["status"] = "ready"
+                self.collection.modify(metadata=metadata)
+            except Exception:
+                self.client.delete_collection(name=self.collection_name)
+                raise
+        elif self.collection.count() == 0:
+            raise ValueError("This knowledge base contains no indexed messages.")
+
+    def _load_dataframe_from_collection(self):
+        response = self.collection.get(include=["metadatas"])
+        rows_by_index = {}
+        for metadata in response["metadatas"]:
+            source_index = int(metadata["source_index"])
+            rows_by_index.setdefault(
+                source_index,
+                {
+                    "date": pd.to_datetime(metadata["date"]),
+                    "user": str(metadata["user"]),
+                    "message": str(metadata["message"]),
+                    "source": str(metadata["source"]),
+                },
+            )
+
+        if not rows_by_index:
+            raise ValueError("This knowledge base contains no indexed messages.")
+        return pd.DataFrame(
+            [rows_by_index[index] for index in sorted(rows_by_index)]
+        ).reset_index(drop=True)
 
     def _index_documents(self):
         chunks = []
@@ -120,6 +297,9 @@ class KnowledgeBaseRAG:
                         "source_index": int(source_index),
                         "chunk_number": chunk_number,
                         "source": str(row.get("source", "Uploaded chat")),
+                        "date": row["date"].isoformat(),
+                        "user": str(row["user"]),
+                        "message": str(row["message"])[:MAX_MESSAGE_CHARS],
                     }
                 )
                 identifiers.append(
@@ -195,6 +375,8 @@ class KnowledgeBaseRAG:
         if not self.documents:
             return []
 
+        if self.embedding_model is None:
+            self.embedding_model = _get_embedding_model()
         top_k = min(max(int(top_k), 1), 30)
         context_window = min(max(int(context_window), 0), 3)
         target_name = self._extract_target_name(question)

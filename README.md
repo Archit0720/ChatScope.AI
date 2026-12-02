@@ -1,46 +1,64 @@
 # ChatScope AI
 
-ChatScope AI turns a WhatsApp text export into an interactive analytics
-dashboard and a private, evidence-grounded chat assistant.
+ChatScope AI turns WhatsApp text exports into an interactive analytics
+dashboard and a private, evidence-grounded chat assistant. Accounts use
+Supabase Auth, while saved knowledge bases persist in ChromaDB on a Render
+persistent disk.
 
 ## What it does
 
 - Explore message, participant, timeline, language, and activity insights.
 - Search and filter messages, then download the filtered results as CSV.
 - Ask questions in natural language and inspect the messages used to answer.
-- Run embeddings and vector retrieval locally; no hosted vector database is
-  required.
+- Ask quick questions with lightweight local TF-IDF retrieval.
+- Create persistent, per-account knowledge bases with local embeddings and
+  ChromaDB.
 
 ## Knowledge-base RAG pipeline
 
-1. The uploaded TXT export is parsed and filtered in the app session.
+1. The uploaded TXT export is parsed in the app process.
 2. Messages are split into overlapping chunks and embedded locally with the
    Apache-2.0 multilingual `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
    model through FastEmbed.
-3. ChromaDB stores the vectors in an in-memory, per-session collection and
-   retrieves relevant messages with cosine similarity.
+3. ChromaDB stores vectors, message metadata, and source names in a
+   persistent, per-user collection on the configured disk.
 4. Only the question and selected evidence are sent to Groq when an answer is
    requested. The model is instructed to cite evidence, treat chat messages as
    untrusted data, and say when the evidence is insufficient.
 
 The approximately 220 MB embedding model downloads on first use and is cached
 by FastEmbed/Streamlit. Model files use Hugging Face's standard HTTPS transfer
-path for compatibility with networks where Xet range downloads fail. Chat
-messages and vectors are not written to a shared persistent database. As with
-any hosted app, the uploaded export is present in the Streamlit server's memory
-for the duration of the session.
+path for compatibility with networks where Xet range downloads fail. Chroma
+stores each knowledge base in its owner's collection; the app checks collection
+ownership before listing, opening, or deleting a base. Deleting a saved base
+permanently deletes its stored vectors and message metadata.
 
 In **Ask AI**, **Ask this chat** uses lightweight TF-IDF search over the
-currently uploaded conversation, so it does not download or initialize the
-embedding model. Choose **Create a knowledge base** to combine the current
-export with up to four additional exports and reuse a Chroma index with local
-embeddings across questions. The knowledge base is held in memory for the
-active browser session; it is not a permanent archive and is discarded when
-that session ends.
+currently uploaded conversation, so it does not initialize the embedding
+model. Choose **Create a knowledge base** to combine the current export (or a
+previously saved base) with up to four additional exports. Saved bases remain
+available after signing out, closing the browser, and redeploying, as long as
+the Render persistent disk remains attached.
 
 On Windows, FastEmbed uses the system certificate store for model downloads so
 trusted machine/proxy certificates can validate HTTPS connections. Do not
 disable certificate verification to work around a network certificate issue.
+
+## Authentication and data storage
+
+- Supabase Auth manages email/password accounts and password verification.
+  ChatScope does not store user passwords.
+- Email confirmation behavior is controlled in the Supabase project's
+  Authentication settings. If confirmation is enabled, new users must confirm
+  their email before signing in.
+- The app uses only the Supabase project URL and public anon/publishable key.
+  Never put a Supabase `service_role` key in this app.
+- Chroma is a local persistent database on the app host's mounted disk, not a
+  managed vector database. Each user's collection is identified and checked
+  against their authenticated Supabase user ID.
+- A Render disk is attached to one service instance. Do not horizontally scale
+  this deployment across multiple app instances unless Chroma is moved to a
+  shared, supported database service.
 
 ## Run locally
 
@@ -54,59 +72,77 @@ Copy-Item .env.example .env
 streamlit run app.py
 ```
 
-Add your Groq key to `.env` for local development:
+Set these values in `.env` for local development:
 
 ```dotenv
 GROQ_API_KEY=your_groq_api_key
 SHARED_KEY_SESSION_LIMIT=5
 SHARED_KEY_DAILY_LIMIT=100
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_ANON_KEY=your_supabase_anon_key
+CHROMA_PERSIST_DIRECTORY=.chroma
 ```
 
-The app also lets a visitor enter their own Groq API key. It is held in that
-browser session and is not saved by ChatScope AI. Never commit `.env` or paste a
-real key into source control.
+Create a Supabase project, enable the Email provider, and use its project URL
+and anon/publishable key. Local Chroma data is written to `.chroma/`, which is
+git-ignored. The app also lets a signed-in user enter their own Groq API key;
+it is held only in that browser session.
 
-## Deploy to Streamlit Community Cloud
+Never commit `.env`, Supabase secrets, or real API keys.
 
-1. Push the project to a GitHub repository.
-2. Create a Streamlit Community Cloud app pointing to `app.py`.
-3. Add deployment secrets in **App settings → Secrets**:
+## Deploy to Render
 
-   ```toml
-   GROQ_API_KEY = "your_groq_api_key"
-   SHARED_KEY_SESSION_LIMIT = "5"
-   SHARED_KEY_DAILY_LIMIT = "100"
+1. Create a Supabase project and enable email/password sign-in. Configure its
+   Authentication URL settings with the deployed Render URL as the Site URL.
+2. Push the project to GitHub and create a Render **Web Service** using the
+   repository.
+3. Set the build command to `pip install -r requirements.txt` and the start
+   command to:
+
+   ```text
+   streamlit run app.py --server.address 0.0.0.0 --server.port $PORT
    ```
 
-4. Deploy. The first AI request downloads and initializes the local embedding
-   model, so allow extra time for the initial indexing step.
+4. Attach a Render persistent disk to the web service. Set its mount path to
+   `/var/data`, then set `CHROMA_PERSIST_DIRECTORY` to
+   `/var/data/chroma`.
+5. Add these environment variables in Render's service settings:
 
-The app must be able to download the public model over HTTPS on first use. If
-initialization fails, check outbound network access and the host's trusted
-certificate configuration.
+   ```text
+   SUPABASE_URL
+   SUPABASE_ANON_KEY
+   CHROMA_PERSIST_DIRECTORY=/var/data/chroma
+   GROQ_API_KEY
+   SHARED_KEY_SESSION_LIMIT=5
+   SHARED_KEY_DAILY_LIMIT=100
+   ```
 
-Visitors using the deployment key are limited per browser session and by a
-deployment-wide daily request cap. The default limits are 5 requests per
-session and 100 requests per day; configure them with the secrets above. If
-Groq rate-limits the deployment key or either app limit is reached, a visitor
-can switch to their own key in the sidebar.
+6. Deploy. The first knowledge-base build downloads the embedding model; later
+   builds reuse the model cache where the host permits it. The Chroma database
+   remains on the mounted disk across app restarts and deploys.
 
-The daily counter is in process memory and resets when the app restarts or at
-the next local date boundary. This protects a small single-instance deployment
-from casual overuse; it is not an identity-backed quota and should not be
-treated as a billing or abuse-prevention boundary. For enforceable per-user
-limits or multi-replica hosting, add authentication and a shared rate-limit
-store before exposing a shared key publicly.
+Render persistent disks require a paid service plan; Render's free service
+filesystem is ephemeral and cannot provide durable Chroma storage. Do not
+deploy with a free ephemeral filesystem and expect saved bases to survive.
+
+Visitors using the deployment Groq key are limited per browser session and by
+a deployment-wide in-process daily cap. The default limits are 5 requests per
+session and 100 requests per day. The daily counter resets when the app
+restarts or at the next local date boundary; it is a fair-use guard, not a
+billing or abuse-prevention boundary.
 
 ## Privacy
 
 - Parsing, analytics, embeddings, and vector search run in the app process.
-- Chroma uses an ephemeral in-memory collection for each browser session.
+- Saved knowledge bases persist on the Render disk and are separated by the
+  signed-in account.
+- Uploaded files remain in server memory while the session is active; a saved
+  knowledge base also stores its indexed message text and metadata on disk.
 - Groq is called only after a visitor asks a question; only the question and
   retrieved evidence are sent for generation.
-- A visitor can use their own Groq key instead of the deployment key.
+- Users can permanently delete a saved knowledge base from the Ask AI tab.
 
 ## Tech stack
 
-Python, Streamlit, Pandas, Plotly, ChromaDB, FastEmbed, multilingual MiniLM
-embeddings, and the Groq API.
+Python, Streamlit, Supabase Auth, Pandas, Plotly, persistent ChromaDB, FastEmbed,
+multilingual MiniLM embeddings, and the Groq API.
