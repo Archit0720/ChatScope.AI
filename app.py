@@ -4,6 +4,7 @@ import os
 import threading
 from datetime import date
 
+import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
@@ -27,11 +28,11 @@ st.set_page_config(
 
 MAX_CHAT_FILE_BYTES = 20 * 1024 * 1024
 PRIMARY = "#6D28D9"
-TEXT = "#251B36"
-MUTED = "#746B82"
-BORDER = "#E9E3F1"
-CHART_BLUE = "#2563EB"
-CHART_CYAN = "#06B6D4"
+TEXT = "#F5F0FF"
+MUTED = "#B7A9C9"
+BORDER = "#352747"
+CHART_BLUE = "#A78BFA"
+CHART_CYAN = "#67E8F9"
 
 BLUES_SCALE = "Blues"
 HEATMAP_SCALE = "Viridis"
@@ -41,9 +42,21 @@ WORDS_SCALE = "Tealgrn"
 st.html(
     """
     <style>
+    .stApp {
+        background:
+            radial-gradient(ellipse at 12% 4%, rgba(124, 58, 237, 0.20), transparent 34%),
+            radial-gradient(ellipse at 92% 18%, rgba(6, 182, 212, 0.10), transparent 29%),
+            linear-gradient(145deg, #090611 0%, #0E0919 52%, #090611 100%);
+    }
+
     @keyframes rise-in {
         from { opacity: 0; transform: translateY(8px); }
         to { opacity: 1; transform: translateY(0); }
+    }
+
+    @keyframes glow-breathe {
+        0%, 100% { box-shadow: 0 16px 54px rgba(0, 0, 0, 0.34), 0 0 24px rgba(139, 92, 246, 0.12); }
+        50% { box-shadow: 0 18px 58px rgba(0, 0, 0, 0.34), 0 0 38px rgba(139, 92, 246, 0.21); }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -56,23 +69,26 @@ st.html(
     }
 
     .hero {
+        position: relative;
+        overflow: hidden;
         padding: 2rem 2.2rem;
         margin-bottom: 1.25rem;
-        border: 1px solid #E6DDF5;
+        border: 1px solid rgba(167, 139, 250, 0.30);
         border-radius: 24px;
-        background: linear-gradient(125deg, #FFFFFF 0%, #F8F4FF 60%, #EFE7FF 100%);
-        box-shadow: 0 12px 35px rgba(64, 38, 101, 0.07);
-        animation: rise-in 450ms ease-out both;
+        background:
+            radial-gradient(ellipse at 88% 12%, rgba(6, 182, 212, 0.13), transparent 34%),
+            linear-gradient(120deg, rgba(28, 17, 47, 0.98), rgba(15, 12, 31, 0.98) 66%, rgba(17, 26, 43, 0.97));
+        animation: rise-in 520ms ease-out both, glow-breathe 7s ease-in-out infinite;
     }
 
     .hero-badge {
         display: inline-block;
         padding: 0.35rem 0.7rem;
         margin-bottom: 0.75rem;
-        border: 1px solid #DDCFFA;
+        border: 1px solid rgba(103, 232, 249, 0.28);
         border-radius: 999px;
-        background: #F1EAFF;
-        color: #6D28D9;
+        background: rgba(103, 232, 249, 0.08);
+        color: #A5F3FC;
         font-size: 0.74rem;
         font-weight: 750;
         letter-spacing: 0.05em;
@@ -81,67 +97,71 @@ st.html(
 
     .hero h1 {
         margin: 0;
-        color: #321A50;
-        font-size: 2.35rem;
+        color: #F8F5FF;
+        font-size: clamp(2.2rem, 5vw, 3.2rem);
         letter-spacing: -0.035em;
+        text-shadow: 0 0 30px rgba(167, 139, 250, 0.22);
     }
 
     .hero p {
         max-width: 800px;
         margin: 0.65rem 0 0;
-        color: #746B82;
+        color: #C6B9DA;
         line-height: 1.65;
     }
 
     .metric-card {
         min-height: 115px;
         padding: 1.2rem 1.25rem;
-        border: 1px solid #E9E3F1;
+        border: 1px solid rgba(167, 139, 250, 0.18);
         border-radius: 18px;
-        background: #FFFFFF;
-        box-shadow: 0 7px 22px rgba(55, 31, 84, 0.045);
-        transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease;
+        background: linear-gradient(145deg, rgba(27, 18, 43, 0.96), rgba(16, 13, 31, 0.96));
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.20);
+        transition: transform 200ms ease, box-shadow 200ms ease, border-color 200ms ease;
     }
 
     .metric-card:hover {
-        transform: translateY(-3px);
-        border-color: #B9A1EF;
-        box-shadow: 0 12px 30px rgba(109, 40, 217, 0.12), 0 0 18px rgba(6, 182, 212, 0.08);
+        transform: translateY(-4px);
+        border-color: rgba(103, 232, 249, 0.54);
+        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32), 0 0 24px rgba(139, 92, 246, 0.19);
     }
 
     .metric-label {
-        color: #766D84;
+        color: #C3B6D8;
         font-size: 0.82rem;
         font-weight: 650;
     }
 
     .metric-value {
         margin-top: 0.32rem;
-        color: #5B21B6;
+        color: #C4B5FD;
         font-size: 1.9rem;
         font-weight: 760;
+        text-shadow: 0 0 20px rgba(167, 139, 250, 0.22);
     }
 
     .metric-note {
         margin-top: 0.35rem;
-        color: #958CA1;
+        color: #9D91AF;
         font-size: 0.74rem;
     }
 
     .answer-card {
         padding: 1.5rem;
         margin-top: 1rem;
-        border: 1px solid #DACBF5;
-        border-left: 5px solid #6D28D9;
+        border: 1px solid rgba(167, 139, 250, 0.32);
+        border-left: 4px solid #A78BFA;
         border-radius: 17px;
-        background: linear-gradient(135deg, #FFFFFF, #F9F6FF);
-        box-shadow: 0 9px 28px rgba(68, 38, 110, 0.07), 0 0 22px rgba(109, 40, 217, 0.08);
-        animation: rise-in 320ms ease-out both;
+        background:
+            radial-gradient(ellipse at 100% 0%, rgba(6, 182, 212, 0.09), transparent 35%),
+            linear-gradient(135deg, rgba(27, 18, 43, 0.99), rgba(14, 11, 27, 0.99));
+        box-shadow: 0 16px 44px rgba(0, 0, 0, 0.28), 0 0 24px rgba(139, 92, 246, 0.10);
+        animation: rise-in 360ms ease-out both;
     }
 
     .answer-label {
         margin-bottom: 0.65rem;
-        color: #6D28D9;
+        color: #A5F3FC;
         font-size: 0.76rem;
         font-weight: 750;
         letter-spacing: 0.05em;
@@ -149,65 +169,66 @@ st.html(
     }
 
     .answer-body {
-        color: #2C2139;
+        color: #F2ECFC;
         line-height: 1.75;
     }
 
     .answer-meta {
         margin-top: 1rem;
         padding-top: 0.8rem;
-        border-top: 1px solid #E9E3F1;
-        color: #7A7087;
+        border-top: 1px solid rgba(167, 139, 250, 0.18);
+        color: #B7A9C9;
         font-size: 0.78rem;
     }
 
     .empty-state {
         padding: 3rem 2rem;
-        border: 1px dashed #D8CDE8;
+        border: 1px dashed rgba(167, 139, 250, 0.38);
         border-radius: 22px;
-        background: #FFFFFF;
+        background: linear-gradient(145deg, rgba(23, 15, 37, 0.95), rgba(12, 10, 25, 0.95));
         text-align: center;
+        animation: rise-in 450ms ease-out both;
+    }
+
+    .st-key-generate-answer button,
+    .st-key-build-knowledge-base button {
+        min-height: 2.8rem;
+        border: 1px solid rgba(196, 181, 253, 0.52);
+        background: linear-gradient(105deg, #6D28D9, #7C3AED 55%, #5B21B6);
+        box-shadow: 0 7px 24px rgba(109, 40, 217, 0.30);
+        transition: transform 180ms ease, box-shadow 180ms ease, filter 180ms ease;
+    }
+
+    .st-key-generate-answer button:hover,
+    .st-key-build-knowledge-base button:hover {
+        transform: translateY(-2px);
+        filter: brightness(1.14);
+        box-shadow: 0 10px 30px rgba(139, 92, 246, 0.42), 0 0 20px rgba(103, 232, 249, 0.16);
     }
 
     .st-key-generate-answer button {
-        min-height: 2.7rem;
-        border: 1px solid #6D28D9;
-        border-radius: 11px;
-        background: #6D28D9;
         color: #FFFFFF;
-        font-weight: 680;
-        transition:
-            transform 160ms ease,
-            box-shadow 160ms ease,
-            background 160ms ease;
-    }
-
-    .st-key-generate-answer button:hover {
-        transform: translateY(-1px);
-        border-color: #5B21B6;
-        background: #5B21B6;
-        color: #FFFFFF;
-        box-shadow: 0 5px 18px rgba(109, 40, 217, 0.28);
+        font-weight: 700;
     }
 
     .st-key-generate-answer button:focus-visible,
+    .st-key-build-knowledge-base button:focus-visible,
     .st-key-download-filtered-results button:focus-visible {
-        outline: 3px solid rgba(6, 182, 212, 0.55);
+        outline: 3px solid rgba(103, 232, 249, 0.75);
         outline-offset: 2px;
     }
 
     .st-key-download-filtered-results button {
         min-height: 2.6rem;
-        border: 1px solid #D5C7ED;
-        border-radius: 11px;
-        background: #FFFFFF;
-        color: #6D28D9;
+        border: 1px solid rgba(167, 139, 250, 0.38);
+        background: rgba(28, 18, 45, 0.92);
+        color: #DDD6FE;
         font-weight: 650;
     }
 
     .st-key-download-filtered-results button:hover {
-        border-color: #B9A1EF;
-        box-shadow: 0 0 16px rgba(109, 40, 217, 0.12);
+        border-color: #A5F3FC;
+        box-shadow: 0 0 18px rgba(103, 232, 249, 0.16);
     }
     </style>
     """
@@ -231,11 +252,11 @@ def style_chart(figure, height=380):
     figure.update_layout(
         height=height,
         margin=dict(l=20, r=20, t=60, b=20),
-        paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#FAFAFC",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(13,9,24,0.68)",
         font=dict(color=TEXT, family="Arial, sans-serif", size=12),
         title=dict(font=dict(size=17, color=TEXT), x=0.02),
-        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor=BORDER, font_color=TEXT),
+        hoverlabel=dict(bgcolor="#1A1228", bordercolor=BORDER, font_color=TEXT),
     )
     figure.update_xaxes(showgrid=False, linecolor=BORDER, tickfont=dict(color=MUTED))
     figure.update_yaxes(gridcolor="#E8EAF1", zeroline=False, tickfont=dict(color=MUTED))
@@ -297,14 +318,55 @@ def configured_limit(name, default):
     return limit
 
 
+def decode_chat(data):
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def build_knowledge_dataframe(primary_name, primary_bytes, extra_files, day_first):
+    uploads = [(primary_name, primary_bytes)]
+    seen_fingerprints = {hashlib.sha256(primary_bytes).hexdigest()}
+    total_bytes = len(primary_bytes)
+
+    for uploaded in extra_files or []:
+        contents = uploaded.getvalue()
+        if len(contents) > MAX_CHAT_FILE_BYTES:
+            raise ValueError(
+                f"{uploaded.name} is larger than the 20 MB per-file limit."
+            )
+
+        fingerprint = hashlib.sha256(contents).hexdigest()
+        if fingerprint not in seen_fingerprints:
+            uploads.append((uploaded.name, contents))
+            seen_fingerprints.add(fingerprint)
+            total_bytes += len(contents)
+
+    if len(uploads) > 5:
+        raise ValueError("A knowledge base can include up to 5 unique chat exports.")
+    if total_bytes > 50 * 1024 * 1024:
+        raise ValueError("A knowledge base cannot exceed 50 MB total.")
+
+    frames = []
+    for name, contents in uploads:
+        parsed = preprocessor.preprocess(decode_chat(contents), day_first=day_first)
+        if parsed.empty:
+            raise ValueError(f"No messages could be parsed from {name}.")
+        parsed["source"] = name
+        frames.append(parsed)
+
+    return pd.concat(frames, ignore_index=True)
+
+
 st.markdown(
     """
     <div class="hero">
-        <div class="hero-badge">Conversation intelligence</div>
+        <div class="hero-badge">PRIVATE • EVIDENCE-GROUNDED • BUILT FOR YOUR CHATS</div>
         <h1>ChatScope AI</h1>
         <p>
-            Explore WhatsApp conversations through interactive analytics,
-            participant insights, searchable messages and evidence-grounded AI answers.
+            Find the signal in your conversations. Explore the patterns, follow the story,
+            and ask an AI that shows you exactly where its answers came from.
         </p>
     </div>
     """,
@@ -793,14 +855,164 @@ with explorer_tab:
     )
 
 with ai_tab:
-    st.subheader("Ask your conversation")
+    st.markdown("## Ask AI")
     st.caption(
-        "Workflow: local indexing → Chroma retrieval → Groq answer with evidence citations."
+        "Choose a quick answer from the current chat, or create a reusable knowledge base from several exports."
     )
+
+    answer_mode = st.radio(
+        "How do you want to use your chats?",
+        ["Ask this chat", "Create a knowledge base"],
+        horizontal=True,
+        key="rag_answer_mode",
+        help=(
+            "Ask this chat indexes the current filtered conversation when you ask. "
+            "A knowledge base combines multiple exports for questions across chats."
+        ),
+    )
+
+    if answer_mode == "Ask this chat":
+        with st.container(border=True):
+            st.markdown("### Quick chat Q&A")
+            st.write(
+                "Ask about the conversation you uploaded. ChatScope retrieves relevant "
+                "messages locally, then Groq answers with citations. No knowledge base is saved."
+            )
+        selected_rag_key = (
+            "chat",
+            upload_fingerprint,
+            day_first,
+            selected_user,
+            str(start_date),
+            str(end_date),
+        )
+        knowledge_ready = True
+    else:
+        with st.container(border=True):
+            st.markdown("### Build a knowledge base")
+            st.write(
+                "Combine this chat with up to 4 other WhatsApp TXT exports, then ask questions "
+                "across all of them. The index is private to this browser session and is "
+                "discarded when the session ends."
+            )
+
+        knowledge_name = st.text_input(
+            "Knowledge base name",
+            value="My conversations",
+            max_chars=60,
+            key="knowledge_base_name",
+        )
+        extra_chat_files = st.file_uploader(
+            "Add more chat exports (optional)",
+            type=["txt"],
+            accept_multiple_files=True,
+            key="knowledge_base_uploads",
+            help="The uploaded chat is included automatically. Add up to 4 more exports.",
+        )
+        upload_signatures = [
+            hashlib.sha256(upload.getvalue()).hexdigest()
+            for upload in extra_chat_files or []
+        ]
+        knowledge_key = (
+            "knowledge-base",
+            upload_fingerprint,
+            tuple(upload_signatures),
+            day_first,
+            knowledge_name.strip(),
+        )
+
+        build_col, clear_col = st.columns([1.2, 1])
+        with build_col:
+            build_knowledge_base = st.button(
+                "Build knowledge base",
+                type="primary",
+                width="stretch",
+                key="build-knowledge-base",
+            )
+        with clear_col:
+            forget_knowledge_base = st.button(
+                "Forget this base",
+                width="stretch",
+                key="forget-knowledge-base",
+            )
+
+        if forget_knowledge_base:
+            st.session_state.pop("knowledge_base_rag", None)
+            st.session_state.pop("knowledge_base_key", None)
+            st.session_state.pop("knowledge_base_stats", None)
+            st.rerun()
+
+        if build_knowledge_base:
+            if not knowledge_name.strip():
+                st.error("Give your knowledge base a name before building it.")
+            elif len(extra_chat_files or []) > 4:
+                st.error("A knowledge base can include this chat and up to 4 more exports.")
+            else:
+                build_status = None
+                try:
+                    with st.status(
+                        "Creating your session knowledge base...",
+                        expanded=True,
+                    ) as build_status:
+                        build_status.write("Reading and combining the chat exports...")
+                        knowledge_df = build_knowledge_dataframe(
+                            uploaded_file.name,
+                            raw_bytes,
+                            extra_chat_files,
+                            day_first,
+                        )
+                        build_status.write(
+                            f"Embedding {len(knowledge_df):,} messages locally and indexing them in Chroma..."
+                        )
+                        knowledge_rag = ChatRAG(knowledge_df)
+                        st.session_state["knowledge_base_rag"] = knowledge_rag
+                        st.session_state["knowledge_base_key"] = knowledge_key
+                        st.session_state["knowledge_base_stats"] = {
+                            "name": knowledge_name.strip(),
+                            "messages": len(knowledge_rag.df),
+                            "sources": knowledge_rag.df["source"].nunique(),
+                        }
+                        build_status.update(
+                            label="Knowledge base is ready",
+                            state="complete",
+                            expanded=False,
+                        )
+                except (UnicodeDecodeError, ValueError) as exc:
+                    if build_status:
+                        build_status.update(
+                            label="Knowledge base could not be built",
+                            state="error",
+                            expanded=False,
+                        )
+                    st.error(str(exc))
+                except RuntimeError as exc:
+                    if build_status:
+                        build_status.update(
+                            label="Knowledge base could not be built",
+                            state="error",
+                            expanded=False,
+                        )
+                    st.error(str(exc))
+
+        knowledge_ready = (
+            st.session_state.get("knowledge_base_key") == knowledge_key
+            and "knowledge_base_rag" in st.session_state
+        )
+        knowledge_stats = st.session_state.get("knowledge_base_stats", {})
+        if knowledge_ready:
+            st.success(
+                f"**{knowledge_stats.get('name', knowledge_name)}** is ready · "
+                f"{knowledge_stats.get('messages', 0):,} messages · "
+                f"{knowledge_stats.get('sources', 0):,} chat export(s)"
+            )
+        elif "knowledge_base_rag" in st.session_state:
+            st.info("Your inputs changed. Rebuild the knowledge base to use the new chats.")
+
+        selected_rag_key = knowledge_key
 
     question = st.text_area(
         "Your question",
-        placeholder="For example: Who is Aashish based on this conversation?",
+        placeholder="Try: What plans did we make for Friday?",
         height=125,
         max_chars=2_000,
     )
@@ -835,7 +1047,7 @@ with ai_tab:
         st.write("")
         st.write("")
         generate_answer = st.button(
-            "Generate grounded answer",
+            "Find answer in chat" if answer_mode == "Ask this chat" else "Ask this knowledge base",
             type="primary",
             width="stretch",
             key="generate-answer",
@@ -844,6 +1056,8 @@ with ai_tab:
     if generate_answer:
         if not question.strip():
             st.warning("Enter a question before generating an answer.")
+        elif not knowledge_ready:
+            st.warning("Build the knowledge base first, then ask your question.")
         elif not groq_key.strip():
             st.warning("Select the app key or add your own Groq API key in the sidebar.")
         elif (
@@ -861,22 +1075,21 @@ with ai_tab:
                 "The deployment's shared-key daily cap has been reached. Switch to your own Groq key."
             )
         else:
+            status = None
             try:
-                rag_cache_key = (
-                    upload_fingerprint,
-                    day_first,
-                    selected_user,
-                    str(start_date),
-                    str(end_date),
-                )
+                with st.status(
+                    "Searching your private conversation...",
+                    expanded=True,
+                ) as status:
+                    if answer_mode == "Create a knowledge base":
+                        rag = st.session_state["knowledge_base_rag"]
+                    else:
+                        if st.session_state.get("chat_rag_key") != selected_rag_key:
+                            status.write("Embedding chat messages locally...")
+                            st.session_state["chat_rag"] = ChatRAG(scoped_df)
+                            st.session_state["chat_rag_key"] = selected_rag_key
+                        rag = st.session_state["chat_rag"]
 
-                with st.status("Preparing your private search...", expanded=True) as status:
-                    if st.session_state.get("rag_cache_key") != rag_cache_key:
-                        status.write("Embedding chat messages locally...")
-                        st.session_state["chat_rag"] = ChatRAG(scoped_df)
-                        st.session_state["rag_cache_key"] = rag_cache_key
-
-                    rag = st.session_state["chat_rag"]
                     status.write("Finding supporting messages...")
                     contexts = rag.retrieve(
                         question=question,
@@ -953,6 +1166,7 @@ with ai_tab:
                                     )
                                 st.markdown(
                                     f"**[{number}] {item['date']} · {item['user']}** "
+                                    f"· {html.escape(item.get('source', 'Uploaded chat'))} "
                                     f"· {relevance}"
                                 )
                                 st.write(item["message"])
@@ -960,6 +1174,12 @@ with ai_tab:
                                     st.divider()
 
             except RateLimitError:
+                if status:
+                    status.update(
+                        label="Groq rate limit reached",
+                        state="error",
+                        expanded=False,
+                    )
                 if using_shared_key:
                     st.error(
                         "Groq has rate-limited the app key. Switch to your own Groq key in the sidebar, or try again later."
@@ -969,18 +1189,50 @@ with ai_tab:
                         "Groq has rate-limited your key. Check your Groq account limits and try again later."
                     )
             except AuthenticationError:
+                if status:
+                    status.update(
+                        label="Groq rejected the API key",
+                        state="error",
+                        expanded=False,
+                    )
                 st.error(
                     "Groq rejected this API key. Check the key or switch key sources in the sidebar."
                 )
             except APIConnectionError:
+                if status:
+                    status.update(
+                        label="Could not connect to Groq",
+                        state="error",
+                        expanded=False,
+                    )
                 st.error(
                     "Could not connect to Groq. Check your connection and try again."
                 )
             except APIStatusError as exc:
+                if status:
+                    status.update(
+                        label=f"Groq returned HTTP {exc.status_code}",
+                        state="error",
+                        expanded=False,
+                    )
                 st.error(
                     f"Groq returned HTTP {exc.status_code}. Check the selected model and key access."
                 )
             except ValueError as exc:
+                if status:
+                    status.update(
+                        label="Could not prepare chat search",
+                        state="error",
+                        expanded=False,
+                    )
+                st.error(str(exc))
+            except RuntimeError as exc:
+                if status:
+                    status.update(
+                        label="Local retrieval failed",
+                        state="error",
+                        expanded=False,
+                    )
                 st.error(str(exc))
 
 st.write("")

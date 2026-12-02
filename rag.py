@@ -1,7 +1,13 @@
+import os
 import re
 import uuid
 
 import chromadb
+import truststore
+
+truststore.inject_into_ssl()
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 from fastembed import TextEmbedding
 from groq import Groq
 import streamlit as st
@@ -31,10 +37,11 @@ MEDIA_MARKERS = {
 def _get_embedding_model():
     try:
         return TextEmbedding(model_name=EMBEDDING_MODEL)
-    except ValueError as exc:
-        raise ValueError(
-            "Could not load the local embedding model. Check internet access "
-            "and that HTTPS certificates are trusted, then retry."
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(
+            "Could not load the local embedding model. Check internet access, "
+            "Hugging Face model access, and trusted HTTPS certificates, then retry. "
+            f"Details: {exc}"
         ) from exc
 
 
@@ -110,6 +117,7 @@ class ChatRAG:
                     {
                         "source_index": int(source_index),
                         "chunk_number": chunk_number,
+                        "source": str(row.get("source", "Uploaded chat")),
                     }
                 )
                 identifiers.append(
@@ -242,6 +250,7 @@ class ChatRAG:
                     "date": row["date"].strftime("%Y-%m-%d %H:%M"),
                     "user": str(row["user"]),
                     "message": message,
+                    "source": str(self.df.iloc[index].get("source", "Uploaded chat")),
                     "score": scores_by_index.get(index),
                     "direct_mention": bool(
                         target_name and target_name in message.lower()
@@ -264,6 +273,7 @@ class ChatRAG:
             block = (
                 f"[{number}]\n"
                 f"Date: {item['date']}\n"
+                f"Source: {item.get('source', 'Uploaded chat')}\n"
                 f"Sender: {item['user']}\n"
                 f"Message: {message}"
             )

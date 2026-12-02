@@ -8,3 +8,4 @@ python-dotenv>=1.0
 plotly
 chromadb>=0.6
 fastembed>=0.5
+truststore>=0.9

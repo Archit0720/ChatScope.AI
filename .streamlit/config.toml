@@ -2,15 +2,25 @@
 maxUploadSize = 20
 
 [theme]
-base = "light"
-primaryColor = "#6D28D9"
-backgroundColor = "#FBFAFD"
-secondaryBackgroundColor = "#FFFFFF"
-textColor = "#251B36"
-linkColor = "#5B21B6"
-borderColor = "#E9E3F1"
-baseRadius = "medium"
-buttonRadius = "medium"
+base = "dark"
+primaryColor = "#8B5CF6"
+backgroundColor = "#090611"
+secondaryBackgroundColor = "#140D20"
+textColor = "#F5F0FF"
+linkColor = "#67E8F9"
+borderColor = "#332744"
+baseRadius = "large"
+buttonRadius = "large"
 font = "sans-serif"
+showWidgetBorder = true
 paddingTop = "1.5rem"
-paddingBottom = "3rem"
+paddingBottom = "2.5rem"
+
+[theme.sidebar]
+backgroundColor = "#100A1A"
+secondaryBackgroundColor = "#180F26"
+textColor = "#F5F0FF"
+codeTextColor = "#F5F0FF"
+borderColor = "#332744"
+primaryColor = "#8B5CF6"
+linkColor = "#67E8F9"

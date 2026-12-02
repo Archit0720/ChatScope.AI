@@ -24,9 +24,22 @@ dashboard and a private, evidence-grounded chat assistant.
    untrusted data, and say when the evidence is insufficient.
 
 The approximately 220 MB embedding model downloads on first use and is cached
-by FastEmbed/Streamlit. Chat messages and vectors are not written to a shared
-persistent database. As with any hosted app, the uploaded export is present in
-the Streamlit server's memory for the duration of the session.
+by FastEmbed/Streamlit. Model files use Hugging Face's standard HTTPS transfer
+path for compatibility with networks where Xet range downloads fail. Chat
+messages and vectors are not written to a shared persistent database. As with
+any hosted app, the uploaded export is present in the Streamlit server's memory
+for the duration of the session.
+
+In **Ask AI**, choose **Ask this chat** for direct Q&A over the currently
+uploaded conversation. Choose **Create a knowledge base** to combine the
+current export with up to four additional exports and reuse that session-only
+index across questions. The knowledge base is held in memory for the active
+browser session; it is not a permanent archive and is discarded when that
+session ends.
+
+On Windows, FastEmbed uses the system certificate store for model downloads so
+trusted machine/proxy certificates can validate HTTPS connections. Do not
+disable certificate verification to work around a network certificate issue.
 
 ## Run locally
 
