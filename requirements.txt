@@ -6,8 +6,8 @@ wordcloud>=1.9
 groq>=1.0
 python-dotenv>=1.0
 plotly
-chromadb>=0.6
 fastembed>=0.5
 truststore>=0.9
 scikit-learn>=1.5
 supabase>=2.0
+postgrest>=0.19

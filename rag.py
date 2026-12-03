@@ -1,16 +1,13 @@
-import hashlib
-import json
 import os
 import re
 import uuid
-from datetime import datetime, timezone
-from pathlib import Path
 
-import chromadb
+import httpx
 import pandas as pd
 import truststore
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+from postgrest.exceptions import APIError
 
 truststore.inject_into_ssl()
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -23,10 +20,12 @@ import streamlit as st
 EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 CHUNK_SIZE = 450
 CHUNK_OVERLAP = 80
-INGEST_BATCH_SIZE = 128
 MAX_EVIDENCE_CHARS = 24_000
 MAX_MESSAGE_CHARS = 2_000
 MAX_INDEX_CHUNKS = 30_000
+EMBEDDING_DIMENSIONS = 384
+DATABASE_BATCH_SIZE = 250
+DATABASE_PAGE_SIZE = 1_000
 MIN_RELEVANCE_SCORE = 0.25
 MAX_QUESTION_CHARS = 2_000
 MEDIA_MARKERS = {
@@ -40,87 +39,85 @@ MEDIA_MARKERS = {
 }
 
 
-def _owner_hash(user_id):
-    return hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:24]
+def _authenticated_supabase_client(user_id):
+    if not user_id:
+        raise ValueError("A signed-in user is required for saved knowledge bases.")
+
+    client = st.session_state.get("supabase_client")
+    authenticated_user = st.session_state.get("authenticated_user")
+    if (
+        client is None
+        or not authenticated_user
+        or str(authenticated_user.get("id")) != str(user_id)
+    ):
+        raise RuntimeError("Your sign-in is no longer available. Please sign in again.")
+
+    return client
 
 
-@st.cache_resource(max_entries=2)
-def _get_persistent_chroma_client(persist_directory):
-    Path(persist_directory).mkdir(parents=True, exist_ok=True)
-    return chromadb.PersistentClient(path=persist_directory)
-
-
-def _collection_name_prefix(user_id):
-    return f"cs-{_owner_hash(user_id)[:12]}-"
-
-
-def _persistent_directory(configured_directory=None):
-    directory = configured_directory or os.getenv("CHROMA_PERSIST_DIRECTORY")
-    if not directory and os.getenv("RENDER"):
+def _execute_database_query(query, operation):
+    try:
+        return query.execute()
+    except APIError as exc:
         raise RuntimeError(
-            "Set CHROMA_PERSIST_DIRECTORY to the mounted Render disk path "
-            "(for example, /var/data/chroma) before saving knowledge bases."
+            f"Supabase {operation} failed: {exc.message}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(
+            f"Could not connect to Supabase while trying to {operation}. "
+            "Check your connection and try again."
+        ) from exc
+
+
+def list_knowledge_bases(user_id):
+    client = _authenticated_supabase_client(user_id)
+    rows = []
+    offset = 0
+    while True:
+        response = _execute_database_query(
+            client.table("knowledge_bases")
+            .select("id,name,message_count,source_names,created_at")
+            .eq("owner_id", str(user_id))
+            .eq("status", "ready")
+            .order("created_at", desc=True)
+            .range(offset, offset + DATABASE_PAGE_SIZE - 1),
+            "load saved knowledge bases",
         )
-    return directory or ".chroma"
+        page = response.data or []
+        rows.extend(page)
+        if len(page) < DATABASE_PAGE_SIZE:
+            break
+        offset += DATABASE_PAGE_SIZE
+
+    return [
+        {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "messages": int(row["message_count"]),
+            "sources": list(row.get("source_names") or []),
+            "created_at": str(row.get("created_at", "")),
+        }
+        for row in rows
+    ]
 
 
-def list_knowledge_bases(user_id, persist_directory=None):
-    if not user_id:
-        raise ValueError("A signed-in user is required to list knowledge bases.")
+def delete_knowledge_base(user_id, knowledge_base_id):
+    client = _authenticated_supabase_client(user_id)
+    try:
+        normalized_id = str(uuid.UUID(str(knowledge_base_id)))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("Invalid knowledge base ID.") from exc
 
-    directory = _persistent_directory(persist_directory)
-    client = _get_persistent_chroma_client(directory)
-    prefix = _collection_name_prefix(user_id)
-    owner_hash = _owner_hash(user_id)
-    knowledge_bases = []
-
-    for collection_info in client.list_collections():
-        name = getattr(collection_info, "name", collection_info)
-        name = str(name)
-        if not name.startswith(prefix):
-            continue
-
-        collection = client.get_collection(name=name)
-        metadata = collection.metadata or {}
-        if (
-            metadata.get("owner_hash") != owner_hash
-            or metadata.get("status") != "ready"
-        ):
-            continue
-
-        try:
-            sources = json.loads(metadata.get("source_names", "[]"))
-        except (TypeError, json.JSONDecodeError):
-            sources = []
-        knowledge_bases.append(
-            {
-                "id": name,
-                "name": str(metadata.get("display_name", "Knowledge base")),
-                "messages": int(metadata.get("message_count", 0)),
-                "sources": sources,
-                "created_at": str(metadata.get("created_at", "")),
-            }
-        )
-
-    return sorted(
-        knowledge_bases,
-        key=lambda item: (item["created_at"], item["name"].casefold()),
-        reverse=True,
+    response = _execute_database_query(
+        client.table("knowledge_bases")
+        .delete()
+        .eq("id", normalized_id)
+        .eq("owner_id", str(user_id))
+        .select("id"),
+        "delete the knowledge base",
     )
-
-
-def delete_knowledge_base(user_id, collection_name, persist_directory=None):
-    if not user_id:
-        raise ValueError("A signed-in user is required to delete a knowledge base.")
-    if not collection_name.startswith(_collection_name_prefix(user_id)):
+    if not response.data:
         raise ValueError("This knowledge base does not belong to the signed-in user.")
-
-    directory = _persistent_directory(persist_directory)
-    client = _get_persistent_chroma_client(directory)
-    collection = client.get_collection(name=collection_name)
-    if (collection.metadata or {}).get("owner_hash") != _owner_hash(user_id):
-        raise ValueError("This knowledge base does not belong to the signed-in user.")
-    client.delete_collection(name=collection_name)
 
 
 @st.cache_resource(max_entries=1, show_spinner="Loading multilingual embeddings...")
@@ -159,7 +156,7 @@ def _split_message(message):
 
 
 class KnowledgeBaseRAG:
-    """Persistent, user-scoped Chroma retrieval with local embeddings."""
+    """User-scoped Supabase pgvector retrieval with local embeddings."""
 
     PREFERRED_MODELS = [
         "openai/gpt-oss-20b",
@@ -172,28 +169,41 @@ class KnowledgeBaseRAG:
         self,
         df=None,
         user_id=None,
-        collection_name=None,
+        knowledge_base_id=None,
         display_name="Knowledge base",
     ):
-        opening_existing = collection_name is not None
-        self.owner_hash = _owner_hash(user_id) if user_id else "ephemeral"
-        if user_id:
-            persist_directory = _persistent_directory()
-            self.client = _get_persistent_chroma_client(persist_directory)
-        else:
-            self.client = chromadb.EphemeralClient()
+        self.user_id = str(user_id) if user_id else None
+        self.is_persistent = self.user_id is not None
+        self.client = (
+            _authenticated_supabase_client(self.user_id)
+            if self.is_persistent
+            else None
+        )
+        self.memory_chunks = []
 
-        if collection_name:
-            if not user_id:
+        if knowledge_base_id:
+            if not self.is_persistent:
                 raise ValueError("A signed-in user is required to open a saved base.")
-            self.collection = self.client.get_collection(name=collection_name)
-            if (self.collection.metadata or {}).get("owner_hash") != self.owner_hash:
+            try:
+                normalized_id = str(uuid.UUID(str(knowledge_base_id)))
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise ValueError("Invalid knowledge base ID.") from exc
+
+            response = _execute_database_query(
+                self.client.table("knowledge_bases")
+                .select("id,status")
+                .eq("id", normalized_id)
+                .eq("owner_id", self.user_id)
+                .eq("status", "ready"),
+                "open the saved knowledge base",
+            )
+            if not response.data:
                 raise ValueError(
-                    "This knowledge base does not belong to the signed-in user."
+                    "This knowledge base does not belong to the signed-in user "
+                    "or is not ready to use."
                 )
-            if (self.collection.metadata or {}).get("status") != "ready":
-                raise ValueError("This knowledge base is not ready to use.")
-            self.df = self._load_dataframe_from_collection()
+            self.knowledge_base_id = normalized_id
+            self.df = self._load_dataframe_from_database()
             self.embedding_model = None
         else:
             if df is None:
@@ -217,93 +227,125 @@ class KnowledgeBaseRAG:
             if self.df.empty:
                 raise ValueError("There are no messages to add to this knowledge base.")
             self.embedding_model = _get_embedding_model()
+            self.knowledge_base_id = str(uuid.uuid4())
+            if self.is_persistent:
+                self._create_database_base(display_name)
 
-            if user_id:
-                collection_name = (
-                    f"{_collection_name_prefix(user_id)}{uuid.uuid4().hex[:20]}"
-                )
-            else:
-                collection_name = f"chatscope-{uuid.uuid4().hex}"
-            created_at = datetime.now(timezone.utc).isoformat()
-            self.collection = self.client.create_collection(
-                name=collection_name,
-                metadata={
-                    "hnsw:space": "cosine",
-                    "owner_hash": self.owner_hash,
-                    "display_name": str(display_name).strip() or "Knowledge base",
-                    "created_at": created_at,
-                    "message_count": len(self.df),
-                    "source_names": json.dumps(
-                        sorted(
-                            self.df.get(
-                                "source",
-                                pd.Series(["Uploaded chat"] * len(self.df)),
-                            )
-                            .astype(str)
-                            .unique()
-                            .tolist()
-                        )
-                    ),
-                    "status": "building",
-                },
-            )
-
-        self.collection_name = self.collection.name
-        self.documents = self.df["message"].tolist()
-        if not opening_existing:
             try:
-                self._index_documents()
-                metadata = dict(self.collection.metadata or {})
-                metadata["status"] = "ready"
-                self.collection.modify(metadata=metadata)
-            except Exception:
-                self.client.delete_collection(name=self.collection_name)
+                self.memory_chunks = self._index_documents()
+                if self.is_persistent:
+                    response = _execute_database_query(
+                        self.client.table("knowledge_bases")
+                        .update({"status": "ready"})
+                        .eq("id", self.knowledge_base_id)
+                        .eq("owner_id", self.user_id)
+                        .eq("status", "building")
+                        .select("id"),
+                        "finish saving the knowledge base",
+                    )
+                    if not response.data:
+                        raise RuntimeError(
+                            "Supabase did not mark the knowledge base as ready."
+                        )
+            except Exception as exc:
+                if self.is_persistent:
+                    try:
+                        _execute_database_query(
+                            self.client.table("knowledge_bases")
+                            .delete()
+                            .eq("id", self.knowledge_base_id)
+                            .eq("owner_id", self.user_id),
+                            "clean up the incomplete knowledge base",
+                        )
+                    except RuntimeError as cleanup_error:
+                        raise RuntimeError(
+                            f"Could not save the knowledge base ({exc}); "
+                            f"cleanup also failed ({cleanup_error})."
+                        ) from exc
                 raise
-        elif self.collection.count() == 0:
-            raise ValueError("This knowledge base contains no indexed messages.")
 
-    def _load_dataframe_from_collection(self):
-        response = self.collection.get(include=["metadatas"])
-        rows_by_index = {}
-        for metadata in response["metadatas"]:
-            source_index = int(metadata["source_index"])
-            rows_by_index.setdefault(
-                source_index,
-                {
-                    "date": pd.to_datetime(metadata["date"]),
-                    "user": str(metadata["user"]),
-                    "message": str(metadata["message"]),
-                    "source": str(metadata["source"]),
-                },
+        self.documents = self.df["message"].tolist()
+
+    def _create_database_base(self, display_name):
+        source_names = sorted(
+            self.df.get(
+                "source",
+                pd.Series(["Uploaded chat"] * len(self.df)),
             )
+            .astype(str)
+            .unique()
+            .tolist()
+        )
+        _execute_database_query(
+            self.client.table("knowledge_bases").insert(
+                {
+                    "id": self.knowledge_base_id,
+                    "owner_id": self.user_id,
+                    "name": str(display_name).strip() or "Knowledge base",
+                    "message_count": len(self.df),
+                    "source_names": source_names,
+                    "status": "building",
+                }
+            ),
+            "create the knowledge base",
+        )
 
-        if not rows_by_index:
+    def _load_dataframe_from_database(self):
+        rows = []
+        offset = 0
+        while True:
+            response = _execute_database_query(
+                self.client.table("knowledge_base_messages")
+                .select("source_index,source,sent_at,sender,message")
+                .eq("knowledge_base_id", self.knowledge_base_id)
+                .eq("owner_id", self.user_id)
+                .order("source_index")
+                .range(offset, offset + DATABASE_PAGE_SIZE - 1),
+                "load knowledge base messages",
+            )
+            page = response.data or []
+            rows.extend(page)
+            if len(page) < DATABASE_PAGE_SIZE:
+                break
+            offset += DATABASE_PAGE_SIZE
+
+        if not rows:
             raise ValueError("This knowledge base contains no indexed messages.")
         return pd.DataFrame(
-            [rows_by_index[index] for index in sorted(rows_by_index)]
+            [
+                {
+                    "date": pd.to_datetime(row["sent_at"]),
+                    "user": str(row["sender"]),
+                    "message": str(row["message"]),
+                    "source": str(row["source"]),
+                }
+                for row in rows
+            ],
+            index=[int(row["source_index"]) for row in rows],
         ).reset_index(drop=True)
 
     def _index_documents(self):
+        message_rows = []
         chunks = []
-        metadata = []
-        identifiers = []
-
         for source_index, row in self.df.iterrows():
-            message_chunks = _split_message(row["message"])
-            for chunk_number, chunk in enumerate(message_chunks):
-                chunks.append(chunk)
-                metadata.append(
+            message_rows.append(
+                {
+                    "knowledge_base_id": self.knowledge_base_id,
+                    "owner_id": self.user_id,
+                    "source_index": int(source_index),
+                    "source": str(row.get("source", "Uploaded chat")),
+                    "sent_at": row["date"].isoformat(),
+                    "sender": str(row["user"]),
+                    "message": str(row["message"])[:MAX_MESSAGE_CHARS],
+                }
+            )
+            for chunk_number, chunk in enumerate(_split_message(row["message"])):
+                chunks.append(
                     {
                         "source_index": int(source_index),
                         "chunk_number": chunk_number,
-                        "source": str(row.get("source", "Uploaded chat")),
-                        "date": row["date"].isoformat(),
-                        "user": str(row["user"]),
-                        "message": str(row["message"])[:MAX_MESSAGE_CHARS],
+                        "content": chunk,
                     }
-                )
-                identifiers.append(
-                    f"message-{source_index}-chunk-{chunk_number}"
                 )
 
         if len(chunks) > MAX_INDEX_CHUNKS:
@@ -312,20 +354,59 @@ class KnowledgeBaseRAG:
                 f"The limit is {MAX_INDEX_CHUNKS:,} message chunks."
             )
 
-        for start in range(0, len(chunks), INGEST_BATCH_SIZE):
-            end = start + INGEST_BATCH_SIZE
-            batch_embeddings = list(
-                self.embedding_model.embed(
-                    chunks[start:end],
-                    batch_size=INGEST_BATCH_SIZE,
+        if self.is_persistent:
+            for start in range(0, len(message_rows), DATABASE_BATCH_SIZE):
+                _execute_database_query(
+                    self.client.table("knowledge_base_messages").insert(
+                        message_rows[start : start + DATABASE_BATCH_SIZE]
+                    ),
+                    "save knowledge base messages",
                 )
-            )
-            self.collection.add(
-                ids=identifiers[start:end],
-                documents=chunks[start:end],
-                metadatas=metadata[start:end],
-                embeddings=[embedding.tolist() for embedding in batch_embeddings],
-            )
+
+        memory_chunks = []
+        for start in range(0, len(chunks), DATABASE_BATCH_SIZE):
+            batch = chunks[start : start + DATABASE_BATCH_SIZE]
+            batch_embeddings = [
+                embedding.tolist()
+                for embedding in self.embedding_model.embed(
+                    [item["content"] for item in batch],
+                    batch_size=DATABASE_BATCH_SIZE,
+                )
+            ]
+            if self.is_persistent:
+                if any(
+                    len(embedding) != EMBEDDING_DIMENSIONS
+                    for embedding in batch_embeddings
+                ):
+                    raise RuntimeError(
+                        "The embedding model output does not match the "
+                        f"database's {EMBEDDING_DIMENSIONS}-dimension vector schema."
+                    )
+                _execute_database_query(
+                    self.client.table("knowledge_base_chunks").insert(
+                        [
+                            {
+                                "knowledge_base_id": self.knowledge_base_id,
+                                "owner_id": self.user_id,
+                                "source_index": item["source_index"],
+                                "chunk_number": item["chunk_number"],
+                                "content": item["content"],
+                                "embedding": embedding,
+                            }
+                            for item, embedding in zip(batch, batch_embeddings)
+                        ]
+                    ),
+                    "save knowledge base vectors",
+                )
+            else:
+                memory_chunks.extend(
+                    {
+                        "source_index": item["source_index"],
+                        "embedding": embedding,
+                    }
+                    for item, embedding in zip(batch, batch_embeddings)
+                )
+        return memory_chunks
 
     def _extract_target_name(self, question):
         patterns = [
@@ -382,27 +463,51 @@ class KnowledgeBaseRAG:
         target_name = self._extract_target_name(question)
         direct_indices = self._direct_mention_indices(target_name)[:top_k]
 
-        response = self.collection.query(
-            query_embeddings=[
-                next(
-                    self.embedding_model.embed(
-                        [question.strip()],
-                        batch_size=1,
-                    )
-                ).tolist()
-            ],
-            n_results=min(top_k * 4, self.collection.count()),
-            include=["metadatas", "distances"],
-        )
+        query_embedding = next(
+            self.embedding_model.embed(
+                [question.strip()],
+                batch_size=1,
+            )
+        ).tolist()
+        if self.is_persistent:
+            if len(query_embedding) != EMBEDDING_DIMENSIONS:
+                raise RuntimeError(
+                    "The embedding model output does not match the "
+                    f"database's {EMBEDDING_DIMENSIONS}-dimension vector schema."
+                )
+            response = _execute_database_query(
+                self.client.rpc(
+                    "match_knowledge_base_chunks",
+                    {
+                        "p_query_embedding": query_embedding,
+                        "p_knowledge_base_id": self.knowledge_base_id,
+                        "p_match_count": min(top_k * 4, 120),
+                    },
+                ),
+                "search the saved knowledge base",
+            )
+            scored_chunks = response.data or []
+        elif self.memory_chunks:
+            similarities = cosine_similarity(
+                [query_embedding],
+                [item["embedding"] for item in self.memory_chunks],
+            ).ravel()
+            best_chunk_indices = similarities.argsort()[::-1][: top_k * 4]
+            scored_chunks = [
+                {
+                    "source_index": self.memory_chunks[index]["source_index"],
+                    "similarity": similarities[index],
+                }
+                for index in best_chunk_indices
+            ]
+        else:
+            scored_chunks = []
 
         ranked_indices = []
         scores_by_index = {}
-        result_metadata = response["metadatas"][0]
-        result_distances = response["distances"][0]
-
-        for item, distance in zip(result_metadata, result_distances):
+        for item in scored_chunks:
             source_index = int(item["source_index"])
-            score = max(0.0, min(1.0, 1.0 - float(distance)))
+            score = max(0.0, min(1.0, float(item["similarity"])))
             if score < MIN_RELEVANCE_SCORE:
                 continue
             if source_index not in scores_by_index:

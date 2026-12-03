@@ -519,14 +519,18 @@ else:
     raw_bytes = b""
     primary_source_name = selected_saved_base["name"]
     upload_fingerprint = f"saved:{selected_saved_base['id']}"
-    try:
-        saved_rag = KnowledgeBaseRAG(
-            user_id=user_id,
-            collection_name=selected_saved_base["id"],
-        )
-    except (RuntimeError, ValueError) as exc:
-        st.error(f"Could not open this saved knowledge base: {exc}")
-        st.stop()
+    saved_base_rag_key = (user_id, selected_saved_base["id"])
+    if st.session_state.get("saved_base_rag_key") != saved_base_rag_key:
+        try:
+            st.session_state["saved_base_rag"] = KnowledgeBaseRAG(
+                user_id=user_id,
+                knowledge_base_id=selected_saved_base["id"],
+            )
+        except (RuntimeError, ValueError) as exc:
+            st.error(f"Could not open this saved knowledge base: {exc}")
+            st.stop()
+        st.session_state["saved_base_rag_key"] = saved_base_rag_key
+    saved_rag = st.session_state["saved_base_rag"]
     df = saved_rag.df.copy()
     dates = pd.to_datetime(df["date"])
     df["date"] = dates
@@ -961,8 +965,8 @@ with ai_tab:
         with st.container(border=True):
             st.markdown("### Your saved knowledge bases")
             st.write(
-                "Saved bases are stored on Render's persistent disk and linked to your "
-                "signed-in account. Select one to ask questions again in a later session."
+                "Saved bases are stored in Supabase and linked to your signed-in "
+                "account. Select one to ask questions again in a later session."
             )
 
         selected_knowledge_base = None
@@ -988,7 +992,17 @@ with ai_tab:
                 disabled=not confirm_delete,
                 key="delete-knowledge-base",
             ):
-                delete_knowledge_base(user_id, selected_knowledge_base["id"])
+                try:
+                    delete_knowledge_base(user_id, selected_knowledge_base["id"])
+                except (RuntimeError, ValueError) as exc:
+                    st.error(f"Could not delete the knowledge base: {exc}")
+                    st.stop()
+                if st.session_state.get("saved_base_rag_key") == (
+                    user_id,
+                    selected_knowledge_base["id"],
+                ):
+                    st.session_state.pop("saved_base_rag", None)
+                    st.session_state.pop("saved_base_rag_key", None)
                 st.session_state.pop("knowledge_base_rag", None)
                 st.session_state.pop("knowledge_base_rag_key", None)
                 st.rerun()
@@ -1046,7 +1060,7 @@ with ai_tab:
                                 primary_df=primary_df,
                             )
                             build_status.write(
-                                f"Embedding {len(knowledge_df):,} messages locally and saving them to Chroma..."
+                                f"Embedding {len(knowledge_df):,} messages locally and saving them to Supabase..."
                             )
                             knowledge_rag = KnowledgeBaseRAG(
                                 knowledge_df,
@@ -1055,7 +1069,7 @@ with ai_tab:
                             )
                             st.session_state["knowledge_base_rag"] = knowledge_rag
                             st.session_state["knowledge_base_rag_key"] = (
-                                knowledge_rag.collection_name
+                                knowledge_rag.knowledge_base_id
                             )
                             build_status.update(
                                 label="Knowledge base saved",
@@ -1165,7 +1179,7 @@ with ai_tab:
                             st.session_state["knowledge_base_rag"] = (
                                 KnowledgeBaseRAG(
                                     user_id=user_id,
-                                    collection_name=selected_knowledge_base["id"],
+                                    knowledge_base_id=selected_knowledge_base["id"],
                                 )
                             )
                             st.session_state["knowledge_base_rag_key"] = (
